@@ -4,6 +4,18 @@ import test from "node:test";
 
 const root = new URL("../", import.meta.url);
 
+test("upscale retains the original arrows with regular weight and matching toolbar size", async () => {
+  const icons = await readFile(new URL("src/icons.tsx", root), "utf8");
+  const styles = await readFile(new URL("src/styles.css", root), "utf8");
+  const app = await readFile(new URL("src/App.tsx", root), "utf8");
+  assert.match(icons, /upscale: ArrowsOut/);
+  assert.match(icons, /weight=\{name === "upscale" \? "regular" : "bold"\}/);
+  assert.match(icons, /name === "upscale" \? "pf-upscale-icon "/);
+  assert.match(styles, /\.toolbar button>\.pf-upscale-icon\{width:25px;height:25px\}/);
+  assert.doesNotMatch(icons, /upscale: "upscale\.svg"/);
+  assert.match(app, /aria-label="新增图片放大任务"[^]*?s\.addUpscaleTask\(position,s\.selected\)[^]*?<PixelIcon name="upscale"/);
+});
+
 test("native canvas restores the original single left icon rail", async () => {
   const app = await readFile(new URL("src/App.tsx", root), "utf8");
   const icons = await readFile(new URL("src/icons.tsx", root), "utf8");
