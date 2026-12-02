@@ -24,7 +24,7 @@ export function PixelIcon({name, className = "", ...props}: {name: PixelIconName
   const file = artwork[name];
   if (file) return <img src={`icons/${file}`} alt="" aria-hidden="true" className={`pf-art-icon ${className}`.trim()} {...props as ImgHTMLAttributes<HTMLImageElement>}/>;
   const Icon = utilities[name]!;
-  return <Icon weight={name === "upscale" ? "regular" : "bold"} className={`pf-utility-icon ${name === "upscale" ? "pf-upscale-icon " : ""}${className}`.trim()} {...props}/>;
+  return <Icon weight="bold" className={`pf-utility-icon ${className}`.trim()} {...props}/>;
 }
 
 export function PixelFlowMark(props: IconProps) {
