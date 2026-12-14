@@ -282,3 +282,30 @@
 .upscale-tiles figure[data-tile-state="failed"] {border-color:#dc514b;}
 .upscale-tiles figure:focus-visible {outline:2px solid #6f3cff;outline-offset:2px;}
 .upscale-tiles figure[aria-disabled="true"] {cursor:default;}
+
+.task-card .web-location {
+  display:inline-flex;
+  align-items:center;
+  padding: 0 7px;
+  height: 26px;
+  border: 1px solid #ced9e5;
+  border-radius: 8px;
+  color: #315675;
+  background: #f4f9ff;
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.task-card .web-location[aria-checked=true] { color: #6042b6; border-color:#d2c5fd; background:#f2edff }
+.task-card .web-location:disabled { opacity:.65; cursor:default }
+.task-card .web-location + .task-segmented-toggle button { padding-inline:6px; white-space:nowrap; font-size:10px }
+
+.task-card[data-generation-mode="browser"] .task-inputs__summary,
+.task-card[data-generation-mode="team_web"] .task-inputs__summary,
+.task-card[data-generation-mode="gemini"] .task-inputs__summary,
+.task-card[data-generation-mode="jimeng"] .task-inputs__summary,
+.task-card[data-generation-mode="midjourney"] .task-inputs__summary {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}

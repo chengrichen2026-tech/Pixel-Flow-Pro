@@ -1,35 +1,43 @@
 import { legacyTaskStatusToRunStatus, type RunStatus } from "./task-run.ts";
-import type { ApiImageModel, GenerationMode, TeamImageModel } from "../types.ts";
+import type { ApiImageModel, GenerationMode, TeamImageModel, WebProvider } from "../types.ts";
 
 export type GenerationProvider = "gpt_web" | "team_cloud" | "api";
-export type GptWebLocation = "local" | "team" | "gemini";
+export type GptWebLocation = "local" | "team";
+export const webLabels = {chatgpt: "GPT", gemini: "Gemini", jimeng: "即梦", midjourney: "Midjourney"} as const;
+export const webProviders = Object.keys(webLabels) as WebProvider[];
 
-export function gptWebLocationsForTask(isUpscale: boolean): GptWebLocation[] {
-  return isUpscale ? ["local", "team"] : ["local", "team", "gemini"];
+export function asWebProvider(value: unknown): WebProvider {
+  if (value == null || value === "browser") return "chatgpt";
+  if (webProviders.includes(value as WebProvider)) return value as WebProvider;
+  throw new Error("不支持的 Web-img 平台");
+}
+
+export function webProviderFor(mode: GenerationMode, saved?: WebProvider): WebProvider {
+  return mode === "team_web" ? asWebProvider(saved) : generationProvider(mode) === "gpt_web" ? asWebProvider(mode) : "chatgpt";
 }
 
 export function normalizeTaskGenerationMode(mode: GenerationMode, isUpscale: boolean): GenerationMode {
-  return isUpscale && mode === "gemini" ? "browser" : mode;
+  return isUpscale && ["gemini", "jimeng", "midjourney"].includes(mode) ? "browser" : mode;
 }
 
 export function generationProvider(mode: GenerationMode): GenerationProvider {
-  if (mode === "browser" || mode === "team_web" || mode === "gemini") return "gpt_web";
+  if (mode === "browser" || mode === "team_web" || webProviders.includes(mode as WebProvider)) return "gpt_web";
   return mode === "team" ? "team_cloud" : "api";
 }
 
 export function gptWebLocation(mode: GenerationMode): GptWebLocation {
-  return mode === "gemini" ? "gemini" : mode === "team_web" ? "team" : "local";
+  return mode === "team_web" ? "team" : "local";
 }
 
-export function generationModeForProvider(provider: GenerationProvider, location: GptWebLocation = "local"): GenerationMode {
-  if (provider === "gpt_web") return location === "gemini" ? "gemini" : location === "team" ? "team_web" : "browser";
+export function generationModeForProvider(provider: GenerationProvider, location: GptWebLocation = "local", platform: WebProvider = "chatgpt"): GenerationMode {
+  if (provider === "gpt_web") return location === "team" ? "team_web" : platform === "chatgpt" ? "browser" : platform;
   return provider === "team_cloud" ? "team" : "api";
 }
 
 export function generationModelLabel(mode: GenerationMode, teamImageModel: TeamImageModel, apiImageModel: ApiImageModel = "gpt-image-2"): string {
   if (mode === "api") return apiImageModel;
   if (mode === "team") return teamImageModel === "sunburst" ? "Sunburst" : "Flare";
-  return mode === "gemini" ? "Gemini Image" : "ChatGPT Image";
+  return mode === "browser" || mode === "team_web" ? "ChatGPT Image" : webLabels[mode] + " Image";
 }
 
 const runStatusLabels: Record<RunStatus, string> = {

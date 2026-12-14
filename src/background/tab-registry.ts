@@ -5,7 +5,7 @@ type TabGrouping = { group?(tabId: number): Promise<void>; managedTabs?(): Promi
 
 export class ConversationUnavailableError extends Error {
   constructor(provider: BrowserProvider = "chatgpt") {
-    super(`保存的 ${provider === "gemini" ? "Gemini" : "ChatGPT"} 对话已失效，或标签页已切换到其他对话`);
+    super(`保存的 ${provider === "gemini" ? "Gemini" : provider === "jimeng" ? "即梦" : provider === "midjourney" ? "Midjourney" : "ChatGPT"} 对话已失效，或标签页已切换到其他对话`);
     this.name = "ConversationUnavailableError";
   }
 }
@@ -32,11 +32,17 @@ export class TabRegistry {
     for (const task of tasks) this.taskTabs.set(task.taskId, { conversationUrl: task.conversationUrl, provider: "chatgpt", reloadSafe: false });
   }
 
+  // Studio feeds may contain unrelated history. Never adopt or close a personal tab for a run.
+  async fresh(taskId: string, provider: BrowserProvider) {
+    this.taskTabs.delete(taskId);
+    return this.ensure(taskId, undefined, provider);
+  }
+
   async ensure(taskId: string, conversationUrl?: string, requestedProvider?: BrowserProvider): Promise<{ tabId: number; conversationUrl: string }> {
     const mapped = this.taskTabs.get(taskId);
     const provider = requestedProvider ?? mapped?.provider ?? "chatgpt";
     const expectedUrl = safeBrowserUrl(conversationUrl ?? mapped?.conversationUrl, provider);
-    if (mapped?.tabId !== undefined) {
+    if (mapped?.tabId !== undefined && mapped.provider === provider) {
       try {
         const tab = await this.tabs.get(mapped.tabId);
         const liveConversationUrl = concreteBrowserConversationUrl(tab.url, provider);
@@ -59,7 +65,7 @@ export class TabRegistry {
     if (this.tabs.query && expectedUrl !== safeBrowserUrl(undefined, provider)) {
       try {
         const claimedTabIds = new Set([...this.taskTabs.values()].flatMap(entry => entry.tabId === undefined ? [] : [entry.tabId]));
-        const candidates = await this.tabs.query({ url: [provider === "gemini" ? "https://gemini.google.com/app*" : "https://chatgpt.com/*"] });
+        const candidates = await this.tabs.query({ url: [new URL(expectedUrl).origin + "/*"] });
         const existing = candidates.find(candidate => candidate.id !== undefined && !claimedTabIds.has(candidate.id) && expectedBrowserConversationMatches(candidate.url, expectedUrl, provider));
         if (existing?.id !== undefined) {
           this.taskTabs.set(taskId, { tabId: existing.id, conversationUrl: existing.url ?? expectedUrl, provider, reloadSafe: false });

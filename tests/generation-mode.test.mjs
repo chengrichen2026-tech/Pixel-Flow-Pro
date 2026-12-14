@@ -14,7 +14,7 @@ test("browser runs wait for an in-flight mode save", async () => {
   assert.match(source, /let currentTask=useStore\.getState\(\)\.project\?\.graph\.nodes\.find/);
   assert.match(source, /aria-label="生图模式"/);
   assert.match(source, /aria-label="Web-img 执行方式"/);
-  assert.match(source, /generationModeForProvider\('gpt_web',next\)/);
+  assert.match(source, /generationModeForProvider\('gpt_web',next,chosen\)/);
 });
 
 test("running ChatGPT task groups stay expanded so background tabs are not frozen", async () => {
@@ -228,7 +228,7 @@ test("switching to browser mode clears inherited API job state", async () => {
   const modeUi = await readFile(new URL("src/App.tsx", root), "utf8");
   const background = await readBackgroundSource();
   assert.match(modeUi, /apiJobId:undefined,statusDetail:undefined/);
-  assert.match(modeUi, /!\['browser','gemini'\]\.includes\(next\)\?\{conversationUrl:undefined\}:\{\}/);
+  assert.match(modeUi, /conversationUrl:undefined,recoverableResult:false/);
   assert.match(modeUi, /modeLocked\(n\.status\)/);
   assert.match(background, /providerJobId: event\.clearApiJobId \? null : event\.apiJobId/);
 });
@@ -337,7 +337,7 @@ test("ChatGPT image responses wait for hydrated image DOM before completing", as
   assert.doesNotMatch(source, /Date\.now\(\) - started > 20e3/);
   assert.match(source, /waitForCompletion\(previousTurnCount, assertCompletionConversation, input\.prompt, input\.expectsImages === true \|\| input\.images\.length > 0\)/);
   assert.match(source, /waitForCompletion\(0, assertCompletionConversation, input\.prompt, input\.expectsImages === true\)/);
-  assert.match(background, /prompt: request\.prompt,\s*images: request\.images,\s*expectsImages: true/);
+  assert.match(background, /prompt: isStudio\(provider\) \? task\.prompt : request\.prompt,\s*images: request\.images,\s*expectsImages: true/);
   assert.match(background, /prompt: appendAspectRatioPrompt\(task\.prompt, task\.aspectRatio \?\? "auto"\),\s*images: \[\],\s*expectsImages: true/);
   assert.match(source, /const hasNewTurn = turns\.length > previousTurnCount;/);
   assert.doesNotMatch(source, /result\.images\.length > 0 && result\.hasCurrentGallery/);
@@ -394,9 +394,9 @@ test("extension startup prunes stale scheduler slots before advancing live tasks
   assert.match(background, /activeTaskScopes[\s\S]*runningKeys\.has\(entry\[0\]\)/);
   assert.ok(background.includes("startupRecoveryReady = reconcileSchedulerSnapshot()"));
   assert.ok(background.includes("recoverInterruptedApiTasks()"));
-  assert.match(background, /isLocalWebMode\(task\.generationMode\) && runtime\.status !== "queued" && !concreteBrowserConversationUrl\(runtime\.conversationUrl, localWebProvider\(task\.generationMode\)\)/);
+  assert.match(background, /isLocalWebMode\(task\.generationMode\) && runtime\.status !== "queued" &&[\s\S]*?isStudio\(task\.generationMode\)[\s\S]*?!concreteBrowserConversationUrl\(runtime\.conversationUrl, localWebProvider\(task\.generationMode\)\)/);
   assert.match(background, /reason: "browser_interrupted"/);
-  assert.match(background, /ChatGPT任务在建立可恢复对话前被中断，请重新运行/);
+  assert.match(background, /网页任务中断，请先检查平台生成记录，未自动重复提交/);
   assert.match(background, /tabRegistry\.pruneMappings\(liveTaskKeys\)/);
   assert.match(background, /browserTaskMessages\.keys\(\)[\s\S]*!liveTaskKeys\.has\(key\)[\s\S]*browserTaskMessages\.delete\(key\)/);
   assert.match(background, /await tabRegistry\.closeOrphanedManagedTabs\(\)/);
@@ -565,7 +565,7 @@ test("repeated ChatGPT uploads re-resolve the live input instead of reusing a de
 test("browser tasks keep reference upload and prompt submission in one adapter transaction", async () => {
   const background = await readBackgroundSource();
   const executeTask = background.slice(background.indexOf("async function executeTask"), background.indexOf("async function startWaitingTasks"));
-  assert.match(executeTask, /const request = await prepareTaskRequest[\s\S]*?prompt: request\.prompt,[\s\S]*?images: request\.images,[\s\S]*?startedAt: Date\.now\(\),[\s\S]*?phase: "preparing_tab"\s*\n\s*};/);
+  assert.match(executeTask, /const request = await prepareTaskRequest[\s\S]*?prompt: isStudio\(provider\) \? task\.prompt : request\.prompt,[\s\S]*?images: request\.images,[\s\S]*?startedAt: Date\.now\(\),[\s\S]*?phase: "preparing_tab"\s*\n\s*};/);
   assert.doesNotMatch(executeTask, /world: "MAIN"/);
   assert.doesNotMatch(executeTask, /images: \[\]/);
   const content = await readFile(new URL("public/contentScript.js", root), "utf8");

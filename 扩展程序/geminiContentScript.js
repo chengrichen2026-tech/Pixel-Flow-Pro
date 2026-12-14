@@ -1,6 +1,6 @@
 // @ts-check
 (() => {
-  const GEMINI_ADAPTER_VERSION = 6;
+  const GEMINI_ADAPTER_VERSION = 9;
   const scope = globalThis;
   const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
   const taskKey = input => `${input.projectId}:${input.taskId}`;
@@ -116,17 +116,35 @@
   }
 
   async function findUploadInput() {
-    for (let attempt = 0; attempt < 15; attempt += 1) {
+    const mounted = imageUploadInput();
+    if (mounted) return mounted;
+    // Gemini mounts its hidden file inputs only after the upload/tools menu opens.
+    // Open that menu, never the menu item that launches the native file picker.
+    const buttons = /** @type {NodeListOf<HTMLButtonElement>} */ (document.querySelectorAll('button[aria-haspopup="menu"]'));
+    const uploadMenu = [...buttons].find(button =>
+      button.isConnected && !button.disabled && button.getAttribute("aria-disabled") !== "true"
+      && button.getClientRects().length > 0
+      && /upload|上传|add files|添加文件/i.test(`${button.getAttribute("aria-label") || ""} ${button.textContent || ""}`)
+    );
+    const openedMenu = uploadMenu?.getAttribute("aria-expanded") !== "true" ? uploadMenu : undefined;
+    openedMenu?.click();
+    const started = Date.now();
+    while (Date.now() - started < 5_000) {
       const input = imageUploadInput();
-      if (input) return input;
+      if (input) {
+        if (openedMenu?.isConnected && openedMenu.getAttribute("aria-expanded") === "true") openedMenu.click();
+        return input;
+      }
       await sleep(100);
     }
+    if (openedMenu?.isConnected && openedMenu.getAttribute("aria-expanded") === "true") openedMenu.click();
     return undefined;
   }
 
   function dispatchCodePaste(file) {
     const target = editor();
     if (!target) return false;
+    /** @type {HTMLElement} */ (target).focus({ preventScroll: true });
     const transfer = new DataTransfer();
     transfer.items.add(file);
     target.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, composed: true, clipboardData: transfer }));
@@ -170,10 +188,17 @@
         fileInput.files = transfer.files;
         fileInput.dispatchEvent(new Event("input", { bubbles: true }));
         fileInput.dispatchEvent(new Event("change", { bubbles: true }));
-      } else {
-        if (!dispatchCodePaste(file)) throw new GeminiAdapterError("selector_missing", `找不到 Gemini 第 ${index + 1} 张图片的代码上传目标`);
-        if (!await waitForUploadSignal(expectedPreviewCount, 2_000)) dispatchCodeDrop(file);
       }
+      let startedUpload = fileInput && await waitForUploadSignal(expectedPreviewCount, 5_000);
+      if (!startedUpload) {
+        if (!dispatchCodePaste(file)) throw new GeminiAdapterError("selector_missing", `找不到 Gemini 第 ${index + 1} 张图片的代码上传目标`);
+        startedUpload = await waitForUploadSignal(expectedPreviewCount, 5_000);
+        if (!startedUpload) {
+          dispatchCodeDrop(file);
+          startedUpload = await waitForUploadSignal(expectedPreviewCount, 5_000);
+        }
+      }
+      if (!startedUpload) throw new GeminiAdapterError("upload_failed", `Gemini 第 ${index + 1} 张参考图上传未启动，请刷新 Gemini 页面后重试`);
       const started = Date.now();
       while (Date.now() - started < 60_000) {
         const root = composerRoot();
@@ -235,10 +260,44 @@
     throw new GeminiAdapterError("selector_missing", "Gemini 没有识别已输入的提示词，请刷新标签页后重试");
   }
 
+  function geminiSources(image) {
+    const current=image.currentSrc || image.src;
+    const candidates=[current];
+    try {
+      const url=new URL(current);
+      if (url.protocol==="https:" && url.hostname.endsWith(".googleusercontent.com")) {
+        const original=url.pathname.replace(/=(?:s\d+|w\d+(?:-h\d+)?)(?:-[a-z0-9]+)*$/i,"=s0");
+        if (original!==url.pathname) {url.pathname=original;candidates.unshift(url.href);}
+      }
+    } catch { /* A rendered blob still works. */ }
+    return candidates;
+  }
+
+  async function bestGeminiImage(image) {
+    const sources=geminiSources(image);
+    for (const src of sources) {
+      try {
+        const response=await fetch(src,{signal:AbortSignal.timeout(14000)});
+        if (!response.ok) continue;
+        const blob=await response.blob();
+        if (!blob.size || blob.size>30*1024*1024 || !/^image\/(png|jpeg|webp)$/.test(blob.type)) continue;
+        const bitmap=await createImageBitmap(blob);
+        const valid=bitmap.width>=image.naturalWidth && bitmap.height>=image.naturalHeight;
+        bitmap.close();
+        if (valid) return blob;
+      } catch { /* Fall back to the rendered image, never resubmit. */ }
+    }
+    const canvas=document.createElement("canvas");
+    canvas.width=image.naturalWidth;
+    canvas.height=image.naturalHeight;
+    const context=canvas.getContext("2d");
+    if (!context) throw new GeminiAdapterError("download_failed","无法读取 Gemini 图片");
+    context.drawImage(image,0,0);
+    return /** @type {Promise<Blob>} */ (new Promise((resolve,reject)=>canvas.toBlob(blob=>blob?resolve(blob):reject(new GeminiAdapterError("download_failed","Gemini 图片解码失败")),"image/png")));
+  }
+
   async function imageToPayload(image) {
-    const response = await fetch(image.currentSrc || image.src);
-    if (!response.ok) throw new GeminiAdapterError("download_failed", `Gemini 图片下载失败：HTTP ${response.status}`);
-    const blob = await response.blob();
+    const blob = await bestGeminiImage(image);
     const buffer = new Uint8Array(await blob.arrayBuffer());
     let binary = "";
     for (let offset = 0; offset < buffer.length; offset += 0x8000) binary += String.fromCharCode(...buffer.subarray(offset, offset + 0x8000));
@@ -252,13 +311,24 @@
     while (Date.now() - started < timeoutMs) {
       const blocks = responseBlocks();
       const latest = blocks.at(-1);
-      const images = blocks.length >= previousResponseCount ? generatedImages(latest) : [];
+      const images = blocks.length > previousResponseCount ? generatedImages(latest).filter(image =>
+        !input.previousImages?.includes(image.currentSrc || image.src)) : [];
       const signature = images.map(image => image.currentSrc || image.src).join("|");
       if (signature && signature === stableSource && !stopButton()) stableCount += 1;
       else stableCount = 0;
       stableSource = signature;
       if (images.length && stableCount >= 2) {
-        return { images: await Promise.all(images.map(imageToPayload)), responseText: responseText(latest) };
+        const payloads=[];
+        for (const [index,image] of images.entries()) {
+          const full=await chrome.runtime.sendMessage({type:"GEMINI_ORIGINAL",projectId:input.projectId,taskId:input.taskId,index}).catch(()=>null);
+          if (!full?.base64) {
+            payloads.push(await imageToPayload(image));
+            input.previewFallback=true;
+            continue;
+          }
+          payloads.push({base64:full.base64,mimeType:full.mimeType});
+        }
+        return { images: payloads, responseText: responseText(latest), previewFallback:input.previewFallback };
       }
       const text = responseText(latest);
       if (blocks.length > previousResponseCount && !stopButton() && /无法.*(生成|图片)|can't.*generate|cannot.*generate|policy|政策/i.test(text)) {
@@ -277,15 +347,25 @@
       await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "waiting_page" });
       await waitForEditor();
       const previousResponseCount = responseBlocks().length;
+      const previousImages = responseBlocks().flatMap(block=>generatedImages(block).map(image=>image.currentSrc||image.src));
+      input.previousImages = previousImages;
       await uploadImages(input, input.images || []);
       await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "sending" });
       const promptEditor = await waitForEditor();
       const prompt = input.prompt || "";
       await setPrompt(promptEditor, prompt);
-      const button = await waitForSendButton(promptEditor, prompt);
+      let target = promptEditor;
+      if (editor() !== promptEditor) {
+        target = await waitForEditor();
+        if (!promptMatches(target,prompt)) await setPrompt(target,prompt);
+      }
+      const button = await waitForSendButton(target, prompt);
+      if (!button.isConnected || !target.isConnected || attachmentPreviewCount() !== (input.images?.length || 0)) {
+        throw new GeminiAdapterError("upload_failed","Gemini 输入栏或参考图数量变化，未发送");
+      }
       button.click();
       await sleep(500);
-      await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "generating" });
+      await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "generating", previousResponseCount, previousImages });
       const result = await waitForResult(input, previousResponseCount);
       await pageMessage({ type: "TASK_RESULT", projectId: input.projectId, taskId: input.taskId, ...result });
       return { accepted: true };
@@ -294,6 +374,7 @@
         type: "TASK_ERROR",
         projectId: input.projectId,
         taskId: input.taskId,
+        recovery: true,
         reason: error instanceof GeminiAdapterError ? error.reason : "gemini_error",
         detail: error instanceof Error ? error.message : String(error)
       }).catch(() => {});
@@ -308,7 +389,7 @@
     if (activeTasks.has(key)) return { accepted: true, duplicate: true };
     activeTasks.add(key);
     try {
-      const result = await waitForResult(input, 0);
+      const result = await waitForResult(input, input.previousResponseCount ?? 0);
       await pageMessage({ type: "TASK_RESULT", projectId: input.projectId, taskId: input.taskId, ...result, recovery: true });
       return { accepted: true };
     } catch (error) {
@@ -322,17 +403,33 @@
   const previous = scope.__pixelFlowGeminiMessageListener;
   if (previous) chrome.runtime.onMessage.removeListener(previous);
   const listener = (message, _sender, sendResponse) => {
+    if (message?.type==="WAIT_GEMINI_ORIGINAL") {
+      void (async()=>{
+        for (let i=0;i<100;i++) {
+          const block=responseBlocks().at(-1);
+          if (block && generatedImages(block).length===1 && block.querySelector('button[aria-label*="下载完整尺寸"],button[aria-label*="Download full" i]')) {
+            sendResponse({ready:true});
+            return;
+          }
+          await sleep(300);
+        }
+        sendResponse({ready:false});
+      })();
+      return true;
+    }
     if (message?.type === "CHECK_GEMINI_ADAPTER") {
       sendResponse({ adapterVersion: GEMINI_ADAPTER_VERSION, submitActive: activeTasks.has(taskKey(message)), url: conversationUrl() });
       return false;
     }
     if (message?.type === "EXECUTE_IN_GEMINI") {
-      void submitTask(message).then(sendResponse);
-      return true;
+      sendResponse({accepted:true});
+      void submitTask(message);
+      return false;
     }
     if (message?.type === "RESUME_GEMINI_RESULT") {
-      void resumeTask(message).then(sendResponse);
-      return true;
+      sendResponse({accepted:true});
+      void resumeTask(message);
+      return false;
     }
     return false;
   };

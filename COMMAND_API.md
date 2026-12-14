@@ -97,3 +97,11 @@ MCP 配置位于 `~/.codex/config.toml` 的 `[mcp_servers.pixel-flow]`。新建 
 当前已有pixel_flow_execute即可调用上述命令；专用MCP工具在重载MCP连接/新聊天后可发现。filePath只由专用MCP工具读取，本机浏览器不读取任意本地文件路径。所有写入仍需唯一requestId与最新expectedRevision。
 
 返回taskId、sourceNodeId、accepted和当前status；accepted不是已完成。用pixel_flow_get_upscale_task轮询status；completed后用finalResults中的nodeId调用pixel_flow_download_image。失败时保留taskId用于诊断/重试，超时先按原requestId查询，不能盲目创建重复任务。单块重生期间旧大图只放在previousResults，不冒充新成品。
+
+### Web-img 任务
+
+使用 task.create。本地 generationMode 可选 browser、gemini、jimeng 或 midjourney。团队使用 generationMode 为 team_web，webProvider 可选 chatgpt、gemini、jimeng 或 midjourney。省略团队平台时默认 GPT。任务箱协议 v11 支持平台筛选，旧执行机仅领取 GPT。即梦按网页当前设置生成，不切换积分开关。网页任务请检查终态、结果节点及图片资产。
+
+webimg.status 返回扩展后台版本、当前画布是否为活动标签页（canvasActive）、接单配置状态和队列数。Midjourney 按任务连接的图片自动替换输入区旧附件。网页已完成但下载失败时，使用 task.recoverMidjourney 和 taskId 补取同一条记录的 4 张图。后续重试失败或取消且没有新记录时，仍可按原卡片对应的任务地址恢复。恢复不提交新生图。成功后回读 run.list 与 getImage。
+
+Gemini 最新单图回复可用 task.geminiOriginal 和 taskId 补取完整尺寸。仅用于已完成、保留有效对话地址的本地 Gemini 任务。成功时原结果节点改用新图片资产，生图次数不变。长下载可用 Bridge 的 timeoutMs 扩大等待时间。超时先回读现有资产。

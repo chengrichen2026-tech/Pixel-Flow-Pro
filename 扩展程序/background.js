@@ -303,7 +303,7 @@ function runEventPatch(event) {
 		const hasContent = event.images.length > 0 || Boolean(event.responseText?.trim());
 		return {
 			conversationUrl: event.conversationUrl,
-			detail: hasContent ? null : "已完成，但没有生成内容"
+			detail: event.previewFallback ? "已回传预览，点击「取原图」重试完整尺寸下载" : hasContent ? null : "已完成，但没有生成内容"
 		};
 	}
 	return {
@@ -4449,6 +4449,21 @@ var comparableChatGptUrl = (url) => {
 	return `${parsed.origin}${pathname}`;
 };
 var expectedChatGptConversationMatches = (actualUrl, expectedUrl) => actualUrl?.startsWith("https://chatgpt.com/") === true && comparableChatGptUrl(actualUrl) === comparableChatGptUrl(expectedUrl);
+var isStudio = (provider) => provider === "jimeng" || provider === "midjourney";
+var studioHome = (provider) => provider === "jimeng" ? "https://jimeng.jianying.com/ai-tool/home?type=image" : "https://www.midjourney.com/imagine";
+function studioUrl(url, provider) {
+	if (!url) return;
+	try {
+		const parsed = new URL(url);
+		if (parsed.username || parsed.password || parsed.origin !== new URL(studioHome(provider)).origin) return;
+		if (provider === "jimeng") {
+			const workspace = parsed.searchParams.get("workspace");
+			if (parsed.pathname === "/ai-tool/generate" && workspace && /^\d+$/.test(workspace)) return parsed.origin + parsed.pathname + "?workspace=" + workspace;
+		} else if (/^\/jobs\/[a-f0-9-]{36}$/.test(parsed.pathname)) return parsed.origin + parsed.pathname;
+	} catch {
+		return;
+	}
+}
 var safeGeminiUrl = (url) => url?.startsWith("https://gemini.google.com/app") ? url : "https://gemini.google.com/app";
 var comparableGeminiUrl = (url) => {
 	const parsed = new URL(safeGeminiUrl(url));
@@ -4469,9 +4484,9 @@ function concreteGeminiConversationUrl(url) {
 		return;
 	}
 }
-var safeBrowserUrl = (url, provider) => provider === "gemini" ? safeGeminiUrl(url) : safeChatGptUrl(url);
-var expectedBrowserConversationMatches = (actualUrl, expectedUrl, provider) => provider === "gemini" ? expectedGeminiConversationMatches(actualUrl, expectedUrl) : expectedChatGptConversationMatches(actualUrl, expectedUrl);
-var concreteBrowserConversationUrl = (url, provider) => provider === "gemini" ? concreteGeminiConversationUrl(url) : concreteChatGptConversationUrl(url);
+var safeBrowserUrl = (url, provider) => isStudio(provider) ? studioUrl(url, provider) ?? studioHome(provider) : provider === "gemini" ? safeGeminiUrl(url) : safeChatGptUrl(url);
+var expectedBrowserConversationMatches = (actualUrl, expectedUrl, provider) => isStudio(provider) ? Boolean(actualUrl && (studioUrl(expectedUrl, provider) ? studioUrl(actualUrl, provider) === studioUrl(expectedUrl, provider) : actualUrl.split(/[?#]/)[0] === studioHome(provider).split("?")[0] || studioUrl(actualUrl, provider))) : provider === "gemini" ? expectedGeminiConversationMatches(actualUrl, expectedUrl) : expectedChatGptConversationMatches(actualUrl, expectedUrl);
+var concreteBrowserConversationUrl = (url, provider) => isStudio(provider) ? studioUrl(url, provider) : provider === "gemini" ? concreteGeminiConversationUrl(url) : concreteChatGptConversationUrl(url);
 function concreteChatGptConversationUrl(url) {
 	if (!url?.startsWith("https://chatgpt.com/")) return void 0;
 	try {
@@ -4486,6 +4501,7 @@ function resolveTaskConversationUrl(message, senderUrl) {
 	return concreteChatGptConversationUrl(message.conversationUrl) ?? concreteChatGptConversationUrl(senderUrl) ?? (senderUrl?.startsWith("https://chatgpt.com/") ? senderUrl : message.conversationUrl);
 }
 function resolveBrowserTaskConversationUrl(message, senderUrl, provider) {
+	if (isStudio(provider)) return studioUrl(message.conversationUrl, provider) ?? studioUrl(senderUrl, provider);
 	if (provider === "chatgpt") return resolveTaskConversationUrl(message, senderUrl);
 	if (message.type === "TASK_ERROR" && message.reason === "conversation_unavailable") return void 0;
 	return concreteGeminiConversationUrl(message.conversationUrl) ?? concreteGeminiConversationUrl(senderUrl) ?? (senderUrl?.startsWith("https://gemini.google.com/app") ? senderUrl : message.conversationUrl);
@@ -4554,7 +4570,361 @@ async function sendWithCurrentChatGptAdapter(tabs, scripting, tabId, message, op
 		type: "EXECUTE_IN_CHATGPT_V3"
 	});
 }
-var isCurrentAdapter = (value) => Boolean(value && typeof value === "object" && value.adapterVersion === 6);
+//#endregion
+//#region src/background/gemini-original.ts
+async function downloadGeminiOriginal(index, expectedUrl) {
+	if (location.origin !== "https://gemini.google.com" || location.href.split(/[?#]/)[0] !== expectedUrl) throw new Error("Gemini 对话已改变");
+	const block = Array.from(document.querySelectorAll("model-response")).at(-1);
+	const button = Array.from(block?.querySelectorAll("button[aria-label*=\"下载完整尺寸\"],button[aria-label*=\"Download full size\" i],button[aria-label*=\"Download full-size\" i]") ?? []).filter((b) => b.closest("single-image, generated-image, .image-container"))[index];
+	if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") throw new Error("未找到完整尺寸下载按钮");
+	const preview = button.closest("single-image, generated-image, .image-container")?.querySelector("img");
+	const minWidth = preview?.naturalWidth ?? 0;
+	const minHeight = preview?.naturalHeight ?? 0;
+	if (minWidth < 256 || minHeight < 256) throw new Error("Gemini 图片未就绪");
+	const create = URL.createObjectURL;
+	const originalFetch = window.fetch;
+	const presentClick = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, "click");
+	const presentDispatch = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, "dispatchEvent");
+	const anchorClick = HTMLAnchorElement.prototype.click;
+	const anchorDispatch = HTMLAnchorElement.prototype.dispatchEvent;
+	let timer = 0;
+	let listener;
+	const captured = /* @__PURE__ */ new Map();
+	const capture = (object) => {
+		const url = create.call(URL, object);
+		if (object instanceof Blob && object.size > 1e5 && /^(image\/|application\/octet-stream|$)/.test(object.type)) captured.set(url, object);
+		return url;
+	};
+	try {
+		const blob = await new Promise((resolve, reject) => {
+			timer = window.setTimeout(() => reject(/* @__PURE__ */ new Error("等待完整尺寸图片超时")), 24e3);
+			function accept(anchor) {
+				if (!anchor.href || location.href.split(/[?#]/)[0] !== expectedUrl) return false;
+				if (captured.has(anchor.href)) {
+					resolve(captured.get(anchor.href));
+					return true;
+				}
+				const url = new URL(anchor.href);
+				if (anchor.href.startsWith("blob:https://gemini.google.com/") || anchor.href.startsWith("data:image/") || url.protocol === "https:" && url.hostname.endsWith(".googleusercontent.com") && anchor.hasAttribute("download")) {
+					fetch(anchor.href).then((r) => r.blob()).then(resolve, reject);
+					return true;
+				}
+				return false;
+			}
+			HTMLAnchorElement.prototype.click = function() {
+				if (!accept(this)) anchorClick.call(this);
+			};
+			HTMLAnchorElement.prototype.dispatchEvent = function(event) {
+				if (event.type === "click" && accept(this)) return false;
+				return anchorDispatch.call(this, event);
+			};
+			listener = (event) => {
+				const anchor = event.target instanceof Element ? event.target.closest("a[download]") : null;
+				if (anchor instanceof HTMLAnchorElement && accept(anchor)) event.preventDefault();
+			};
+			document.addEventListener("click", listener, true);
+			URL.createObjectURL = (object) => {
+				const url = capture(object);
+				const file = captured.get(url);
+				if (file && location.href.split(/[?#]/)[0] === expectedUrl) createImageBitmap(file).then((bitmap) => {
+					const full = Math.abs(bitmap.width / bitmap.height - minWidth / minHeight) < .01 && bitmap.width >= minWidth && bitmap.height >= minHeight;
+					bitmap.close();
+					if (full) resolve(file);
+				}).catch(() => {});
+				return url;
+			};
+			window.fetch = async function(...args) {
+				const response = await originalFetch.apply(window, args);
+				if (response.ok && response.url && /^https:\/\/[a-z0-9.-]+\.googleusercontent\.com\//i.test(response.url) && /^image\//i.test(response.headers.get("content-type") || "")) response.clone().blob().then(async (file) => {
+					if (file.size < 1e5 || file.size > 33554432) return;
+					const bitmap = await createImageBitmap(file);
+					const same = bitmap.width >= minWidth && bitmap.height >= minHeight && Math.abs(bitmap.width / bitmap.height - minWidth / minHeight) < .01;
+					bitmap.close();
+					if (same && location.href.split(/[?#]/)[0] === expectedUrl) resolve(file);
+				}).catch(() => {});
+				return response;
+			};
+			button.click();
+		});
+		if (!blob.size || blob.size > 33554432) throw new Error("Gemini 原图大小异常");
+		const bitmap = await createImageBitmap(blob);
+		const width = bitmap.width, height = bitmap.height;
+		bitmap.close();
+		if (width < minWidth || height < minHeight) throw new Error("完整尺寸文件小于预览");
+		const bytes = new Uint8Array(await blob.arrayBuffer());
+		const mimeType = bytes[0] === 137 && bytes[1] === 80 ? "image/png" : bytes[0] === 255 && bytes[1] === 216 ? "image/jpeg" : bytes[0] === 82 && bytes[8] === 87 ? "image/webp" : "";
+		if (!mimeType) throw new Error("完整尺寸文件格式无效");
+		let binary = "";
+		for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+		return {
+			base64: btoa(binary),
+			mimeType,
+			width,
+			height
+		};
+	} catch (error) {
+		return { error: String(error) };
+	} finally {
+		clearTimeout(timer);
+		URL.createObjectURL = create;
+		window.fetch = originalFetch;
+		if (presentClick) Object.defineProperty(HTMLAnchorElement.prototype, "click", presentClick);
+		else delete HTMLAnchorElement.prototype.click;
+		if (presentDispatch) Object.defineProperty(HTMLAnchorElement.prototype, "dispatchEvent", presentDispatch);
+		else delete HTMLAnchorElement.prototype.dispatchEvent;
+		if (listener) document.removeEventListener("click", listener, true);
+	}
+}
+function geminiDownloadUrl(item, since) {
+	if (!(Date.parse(item.startTime) >= since - 1e3) || item.byExtensionId) return;
+	if (item.referrer && !item.referrer.startsWith("https://gemini.google.com/")) return;
+	const url = item.finalUrl || item.url;
+	if (url.startsWith("blob:https://gemini.google.com/")) return url;
+	if (!/^https:\/\/[a-z0-9.-]+\.googleusercontent\.com\//i.test(url)) return;
+	if (!/Gemini_Generated_Image/i.test(item.filename) && !/\/(?:gg-dl|rd-gg-dl)\//i.test(url)) return;
+	return url;
+}
+async function signature(blob) {
+	const bitmap = await createImageBitmap(blob);
+	try {
+		const context = new OffscreenCanvas(16, 16).getContext("2d");
+		context.drawImage(bitmap, 0, 0, 16, 16);
+		return {
+			pixels: context.getImageData(0, 0, 16, 16).data,
+			width: bitmap.width,
+			height: bitmap.height
+		};
+	} finally {
+		bitmap.close();
+	}
+}
+async function readGeminiOriginal(tabId, index, expectedUrl) {
+	const [preview] = await chrome.scripting.executeScript({
+		target: { tabId },
+		args: [index],
+		func: async (i) => {
+			const img = Array.from(document.querySelectorAll("model-response")).at(-1)?.querySelectorAll("single-image img, generated-image img, .image-container img")[i];
+			if (!img?.naturalWidth) return;
+			const canvas = document.createElement("canvas");
+			canvas.width = 16;
+			canvas.height = 16;
+			const context = canvas.getContext("2d");
+			context.drawImage(img, 0, 0, 16, 16);
+			return {
+				pixels: Array.from(context.getImageData(0, 0, 16, 16).data),
+				width: img.naturalWidth,
+				height: img.naturalHeight
+			};
+		}
+	});
+	if (!preview.result) throw new Error("无法校验 Gemini 图片");
+	const sample = preview.result;
+	async function checked(blob) {
+		if (!blob.size || blob.size > 33554432 || !/^image\/(png|jpeg|webp)$/.test(blob.type)) throw new Error("原图文件无效");
+		const { pixels, width, height } = await signature(blob);
+		if (pixels.reduce((sum, value, i) => sum + Math.abs(value - sample.pixels[i]), 0) / pixels.length > 18 || width < sample.width || height < sample.height) throw new Error("原图与任务预览不匹配");
+		return {
+			base64: bytesToBase64(await blob.arrayBuffer()),
+			mimeType: blob.type,
+			width,
+			height
+		};
+	}
+	const started = Date.now();
+	const pending = /* @__PURE__ */ new Set();
+	const observe = (item) => {
+		const url = geminiDownloadUrl(item, started);
+		if (url) pending.add(url);
+	};
+	chrome.downloads.onCreated.addListener(observe);
+	try {
+		const [reply] = await chrome.scripting.executeScript({
+			target: { tabId },
+			world: "MAIN",
+			func: downloadGeminiOriginal,
+			args: [index, expectedUrl]
+		});
+		const result = reply?.result;
+		if (result?.base64 && result.base64.length < 45e6) return checked(decodeBase64(result.base64, result.mimeType));
+		(await chrome.downloads.search({
+			startedAfter: (/* @__PURE__ */ new Date(started - 1e3)).toISOString(),
+			limit: 12
+		})).forEach(observe);
+		for (const url of pending) try {
+			if (url.startsWith("blob:")) {
+				const [file] = await chrome.scripting.executeScript({
+					target: { tabId },
+					args: [url],
+					func: async (src) => {
+						const blob = await (await fetch(src)).blob();
+						return new Promise((resolve, reject) => {
+							const reader = new FileReader();
+							reader.onload = () => resolve(String(reader.result));
+							reader.onerror = () => reject(reader.error);
+							reader.readAsDataURL(blob);
+						});
+					}
+				});
+				const match = /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/.exec(file.result || "");
+				if (match) return await checked(decodeBase64(match[2], match[1]));
+			} else {
+				const response = await fetch(url, {
+					credentials: "include",
+					signal: AbortSignal.timeout(15e3)
+				});
+				if (response.ok) return await checked(await response.blob());
+			}
+		} catch {}
+		throw new Error((result?.error || "未收到原图") + "，匹配到 " + pending.size + " 个下载");
+	} finally {
+		chrome.downloads.onCreated.removeListener(observe);
+	}
+}
+//#endregion
+//#region src/background/studio-bridge.ts
+function recoverableMidjourneyUrl(runs) {
+	for (let i = runs.length - 1; i >= 0; i--) {
+		const run = runs[i];
+		if (run.provider !== "midjourney" || !["failed", "canceled"].includes(run.status)) return;
+		if (run.conversationUrl) {
+			if (run.status === "failed") return concreteBrowserConversationUrl(run.conversationUrl, "midjourney");
+			return;
+		}
+	}
+}
+function shouldRefreshMidjourney(message, tab, now) {
+	return message.browserProvider === "midjourney" && message.phase === "submitted" && !message.recordId && !message.feedRefreshed && Array.isArray(message.baseline) && typeof message.submittedAt === "number" && now - message.submittedAt >= 2e4 && tab.status === "complete" && !tab.active && tab.url?.split(/[?#]/)[0] === "https://www.midjourney.com/imagine";
+}
+async function connectStudio(tabId, message, resume = false) {
+	const probe = () => chrome.tabs.sendMessage(tabId, {
+		type: "CHECK_STUDIO",
+		taskId: message.taskId
+	}).catch(() => null);
+	let state = await probe();
+	if (!state) {
+		await chrome.scripting.executeScript({
+			target: { tabId },
+			files: ["studioContentScript.js"]
+		});
+		state = await probe();
+	}
+	if (!state || state.provider !== message.browserProvider) throw new Error("无法连接目标生图页面");
+	if (state.active && resume) return;
+	if (!(await chrome.tabs.sendMessage(tabId, {
+		...message,
+		type: resume ? "RESUME_STUDIO" : "EXECUTE_STUDIO"
+	}))?.accepted) throw new Error("生图页面正在处理其他任务");
+}
+function studioAssetSources(provider, src, recordId) {
+	const url = new URL(src);
+	if (url.protocol !== "https:" || url.username || url.password || url.port) throw new Error("图片地址无效");
+	if (provider === "jimeng" && /^p\d+-dreamina-sign\.byteimg\.com$/.test(url.hostname) && url.pathname.startsWith("/tos-")) return [url.href];
+	const match = /^\/([a-f0-9-]{36})\/0_([0-3])(?:_[\w-]+)?\.(?:webp|png|jpe?g)$/i.exec(url.pathname);
+	if (provider === "midjourney" && url.hostname === "cdn.midjourney.com" && match && match[1] === recordId) {
+		const original = url.origin + "/" + match[1] + "/0_" + match[2];
+		return [original + ".png", original + ".jpeg"];
+	}
+	throw new Error("图片地址与生成平台或任务不匹配");
+}
+async function readMjOriginal(job, index) {
+	if (location.origin !== "https://www.midjourney.com" || !/^[a-f0-9-]{36}$/i.test(job) || !Number.isInteger(index) || index < 0 || index > 3 || !(location.pathname === "/imagine" || location.pathname === "/jobs/" + job)) return;
+	const prefix = "https://cdn.midjourney.com/" + job + "/0_" + index;
+	for (const extension of [".jpeg", ".png"]) try {
+		const res = await fetch(prefix + extension, {
+			redirect: "error",
+			signal: AbortSignal.timeout(12e3)
+		});
+		if (!res.ok) continue;
+		const blob = await res.blob();
+		if (!/^image\/(jpeg|png|webp)$/.test(blob.type) || !blob.size || blob.size > 33554432) continue;
+		const bitmap = await createImageBitmap(blob);
+		const valid = Math.min(bitmap.width, bitmap.height) >= 256;
+		bitmap.close();
+		if (!valid) continue;
+		const reader = new FileReader();
+		return {
+			base64: await new Promise((resolve, reject) => {
+				reader.onload = () => resolve(String(reader.result).split(",")[1]);
+				reader.onerror = () => reject(reader.error);
+				reader.readAsDataURL(blob);
+			}),
+			mimeType: blob.type
+		};
+	} catch {}
+}
+async function studioImage(provider, src, recordId) {
+	let failure;
+	const sources = studioAssetSources(provider, src, recordId);
+	const delays = provider === "midjourney" ? [
+		0,
+		1200,
+		2500,
+		5e3,
+		9e3,
+		14e3
+	] : [0, 1200];
+	for (const delay of delays) {
+		if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+		for (const source of sources) try {
+			const response = await fetch(source, {
+				redirect: "error",
+				cache: "no-store",
+				credentials: provider === "midjourney" ? "include" : "omit",
+				signal: AbortSignal.timeout(12e3)
+			});
+			if (!response.ok) {
+				failure = /* @__PURE__ */ new Error("下载图片失败 HTTP " + response.status);
+				if (response.status === 403 || response.status === 404) continue;
+				break;
+			}
+			const blob = await response.blob();
+			if (!/^image\/(webp|png|jpeg)$/.test(blob.type) || !blob.size || blob.size > 33554432) throw new Error("图片格式或大小异常");
+			const bitmap = await createImageBitmap(blob);
+			const ok = Math.min(bitmap.width, bitmap.height) >= 256;
+			bitmap.close();
+			if (!ok) throw new Error("图片尺寸过小");
+			return {
+				base64: bytesToBase64(await blob.arrayBuffer()),
+				mimeType: blob.type
+			};
+		} catch (error) {
+			failure = error;
+			break;
+		}
+	}
+	throw failure;
+}
+function midjourneyImages(recordId, tabId) {
+	if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(recordId)) throw new Error("Midjourney 记录无效");
+	return Promise.all([
+		0,
+		1,
+		2,
+		3
+	].map(async (index) => {
+		if (tabId !== void 0) {
+			const [page] = await chrome.scripting.executeScript({
+				target: { tabId },
+				func: readMjOriginal,
+				args: [recordId, index]
+			}).catch(() => []);
+			if (page?.result?.base64) return page.result;
+		}
+		return studioImage("midjourney", "https://cdn.midjourney.com/" + recordId + "/0_" + index + ".png", recordId);
+	}));
+}
+var webProviders = Object.keys({
+	chatgpt: "GPT",
+	gemini: "Gemini",
+	jimeng: "即梦",
+	midjourney: "Midjourney"
+});
+function asWebProvider(value) {
+	if (value == null || value === "browser") return "chatgpt";
+	if (webProviders.includes(value)) return value;
+	throw new Error("不支持的 Web-img 平台");
+}
+var isCurrentAdapter = (value) => Boolean(value && typeof value === "object" && value.adapterVersion === 9);
 async function probeGeminiAdapter(tabs, tabId, message) {
 	try {
 		const state = await tabs.sendMessage(tabId, {
@@ -4618,7 +4988,7 @@ var TaskTabGrouper = class {
 //#region src/background/tab-registry.ts
 var ConversationUnavailableError = class extends Error {
 	constructor(provider = "chatgpt") {
-		super(`保存的 ${provider === "gemini" ? "Gemini" : "ChatGPT"} 对话已失效，或标签页已切换到其他对话`);
+		super(`保存的 ${provider === "gemini" ? "Gemini" : provider === "jimeng" ? "即梦" : provider === "midjourney" ? "Midjourney" : "ChatGPT"} 对话已失效，或标签页已切换到其他对话`);
 		this.name = "ConversationUnavailableError";
 	}
 };
@@ -4650,11 +5020,15 @@ var TabRegistry = class {
 			reloadSafe: false
 		});
 	}
+	async fresh(taskId, provider) {
+		this.taskTabs.delete(taskId);
+		return this.ensure(taskId, void 0, provider);
+	}
 	async ensure(taskId, conversationUrl, requestedProvider) {
 		const mapped = this.taskTabs.get(taskId);
 		const provider = requestedProvider ?? mapped?.provider ?? "chatgpt";
 		const expectedUrl = safeBrowserUrl(conversationUrl ?? mapped?.conversationUrl, provider);
-		if (mapped?.tabId !== void 0) try {
+		if (mapped?.tabId !== void 0 && mapped.provider === provider) try {
 			const tab = await this.tabs.get(mapped.tabId);
 			const liveConversationUrl = concreteBrowserConversationUrl(tab.url, provider);
 			const baseUrl = safeBrowserUrl(void 0, provider);
@@ -4689,7 +5063,7 @@ var TabRegistry = class {
 		}
 		if (this.tabs.query && expectedUrl !== safeBrowserUrl(void 0, provider)) try {
 			const claimedTabIds = new Set([...this.taskTabs.values()].flatMap((entry) => entry.tabId === void 0 ? [] : [entry.tabId]));
-			const existing = (await this.tabs.query({ url: [provider === "gemini" ? "https://gemini.google.com/app*" : "https://chatgpt.com/*"] })).find((candidate) => candidate.id !== void 0 && !claimedTabIds.has(candidate.id) && expectedBrowserConversationMatches(candidate.url, expectedUrl, provider));
+			const existing = (await this.tabs.query({ url: [new URL(expectedUrl).origin + "/*"] })).find((candidate) => candidate.id !== void 0 && !claimedTabIds.has(candidate.id) && expectedBrowserConversationMatches(candidate.url, expectedUrl, provider));
 			if (existing?.id !== void 0) {
 				this.taskTabs.set(taskId, {
 					tabId: existing.id,
@@ -5497,9 +5871,9 @@ var resumedBrowserUrls = /* @__PURE__ */ new Map();
 var browserRecoveryReloadedAt = /* @__PURE__ */ new Map();
 var lastBrowserLaunchAt = 0;
 var startupRecoveryReady = Promise.resolve();
-var localWebProvider = (mode) => mode === "gemini" ? "gemini" : "chatgpt";
-var isLocalWebMode = (mode) => mode === "browser" || mode === "gemini";
-var normalizedGenerationMode = (mode) => mode === "api" ? "api" : mode === "team" ? "team" : mode === "team_web" ? "team_web" : mode === "gemini" ? "gemini" : "browser";
+var localWebProvider = (mode) => isStudio(mode) ? mode : mode === "gemini" ? "gemini" : "chatgpt";
+var isLocalWebMode = (mode) => mode === "browser" || mode === "gemini" || isStudio(mode);
+var normalizedGenerationMode = (mode) => isStudio(mode) ? mode : mode === "api" ? "api" : mode === "team" ? "team" : mode === "team_web" ? "team_web" : mode === "gemini" ? "gemini" : "browser";
 var schedulerReady = chrome.storage.session.get([
 	"schedulerState",
 	"activeTaskTabs",
@@ -5534,6 +5908,19 @@ var schedulerReady = chrome.storage.session.get([
 				"delivering"
 			].includes(runtime.status)) continue;
 			const provider = localWebProvider(task.generationMode);
+			if (isStudio(provider)) {
+				const key = createTaskScopeKey(project.id, task.id);
+				const saved = browserTaskMessages.get(key);
+				if (saved?.studioRun === latestRuns.get(task.id)?.id && saved?.tabId) {
+					tabRegistry.map(key, saved.tabId, saved.expectedConversationUrl, provider);
+					if (!queue.running.includes(key)) queue.running.push(key);
+					pendingScopes.set(key, {
+						projectId: project.id,
+						taskId: task.id
+					});
+				} else browserTaskMessages.delete(key);
+				continue;
+			}
 			const conversationUrl = concreteBrowserConversationUrl(runtime.conversationUrl, provider);
 			if (!conversationUrl) continue;
 			const key = createTaskScopeKey(project.id, task.id);
@@ -5687,7 +6074,9 @@ async function persistAndBroadcast(message) {
 			});
 		}
 		await broadcast({
-			...message,
+			type: message.type,
+			projectId: message.projectId,
+			taskId: message.taskId,
 			persisted: true
 		});
 	}
@@ -5815,11 +6204,19 @@ var teamWebWorkerReady = Promise.all([schedulerReady, chrome.storage.local.get([
 	const restored = Array.isArray(stored[TEAM_WEB_ACTIVE_JOBS_STORAGE]) ? stored[TEAM_WEB_ACTIVE_JOBS_STORAGE] : stored[TEAM_WEB_ACTIVE_STORAGE] ? [stored[TEAM_WEB_ACTIVE_STORAGE]] : [];
 	for (const active of restored.filter((item) => item?.job?.id)) {
 		activeTeamWebJobs.set(active.job.id, active);
-		const conversationUrl = concreteChatGptConversationUrl(active.conversationUrl);
+		const provider = asWebProvider(active.job.webProvider);
+		if (isStudio(provider)) {
+			const key = activeTeamWebKey(active);
+			const saved = browserTaskMessages.get(key);
+			if (saved?.tabId) tabRegistry.map(key, saved.tabId, saved.expectedConversationUrl, provider);
+			continue;
+		}
+		const conversationUrl = concreteBrowserConversationUrl(active.conversationUrl, provider);
 		if (!conversationUrl) continue;
 		const key = createTaskScopeKey(TEAM_WEB_PROJECT_ID, active.job.id);
 		const message = recoveryMessage({
 			type: "EXECUTE_IN_CHATGPT_V3",
+			browserProvider: provider,
 			projectId: TEAM_WEB_PROJECT_ID,
 			taskId: active.job.id,
 			prompt: active.job.prompt,
@@ -5831,7 +6228,7 @@ var teamWebWorkerReady = Promise.all([schedulerReady, chrome.storage.local.get([
 			phase: "submitted"
 		});
 		browserTaskMessages.set(key, message);
-		tabRegistry.map(key, void 0, conversationUrl);
+		tabRegistry.map(key, void 0, conversationUrl, provider);
 	}
 	if (activeTeamWebJobs.size) scheduleBrowserResultRecoveryAlarm();
 });
@@ -5862,6 +6259,34 @@ async function reconcileBrowserTaskResults() {
 	}
 	for (const [key, message] of browserTaskMessages) {
 		if (!queue.running.includes(key) && ![...activeTeamWebJobs.values()].some((active) => createTaskScopeKey(TEAM_WEB_PROJECT_ID, active.job.id) === key)) continue;
+		if (isStudio(message.browserProvider)) {
+			try {
+				const tab = await chrome.tabs.get(message.tabId);
+				if (!expectedBrowserConversationMatches(tab.url, void 0, message.browserProvider)) throw new Error("生图标签已离开目标站点");
+				if (message.phase !== "submitted" && Date.now() - message.startedAt > 15e4) throw new Error("网页准备超时，请检查登录或上传状态，未自动重发");
+				if (Date.now() - message.startedAt > 12e5) throw new Error("网页生图等待超时，请先检查平台记录，未自动重发");
+				if (message.phase === "submitted" && tab.status === "complete") {
+					if (browserTaskMessages.get(key) !== message) continue;
+					if (shouldRefreshMidjourney(message, tab, Date.now())) {
+						message.feedRefreshed = true;
+						await saveBrowserTaskMessages();
+						if (browserTaskMessages.get(key) !== message || !tabRegistry.ownsTab(key, tab.id)) continue;
+						await reloadTabAndWait(tab.id);
+						if (browserTaskMessages.get(key) !== message) continue;
+					}
+					await connectStudio(message.tabId, message, true);
+				}
+			} catch (error) {
+				await handlePageTaskMessage({
+					...message,
+					type: "TASK_ERROR",
+					reason: "studio_interrupted",
+					recovery: true,
+					detail: String(error)
+				}, { id: message.tabId });
+			}
+			continue;
+		}
 		try {
 			const provider = message.browserProvider === "gemini" ? "gemini" : "chatgpt";
 			const mapped = await tabRegistry.ensure(key, message.expectedConversationUrl, provider);
@@ -5892,6 +6317,7 @@ var TEAM_GATEWAY_CHUNK_CHARACTERS = 6e5;
 var TEAM_GATEWAY_CHUNK_PACE_MS = 250;
 async function submitTeamGatewayJob(input, existingJobId, onJobCreated) {
 	const health = await teamGatewayRequest("/health");
+	if (input.webProvider && input.webProvider !== "chatgpt" && !(Number(health.protocolVersion) >= 11)) throw new Error("任务箱未升级到协议 v11，已停止提交以免错发到 GPT");
 	if (Number(health.protocolVersion || 1) < 2) {
 		const submitted = await teamGatewayRequest("/jobs", {
 			method: "POST",
@@ -5909,6 +6335,7 @@ async function submitTeamGatewayJob(input, existingJobId, onJobCreated) {
 		headers: { "Content-Type": "application/json" },
 		body: JSON.stringify({
 			requestId: input.requestId,
+			webProvider: input.webProvider,
 			prompt: input.prompt,
 			ratio: input.ratio,
 			imageCount: images.length,
@@ -6027,12 +6454,14 @@ async function teamWebWorkerSettings() {
 		"pixelFlowTeamWebWorkerRelayUrl",
 		"pixelFlowTeamWebWorkerDeviceToken",
 		"pixelFlowTeamWebWorkerId",
-		"pixelFlowTeamWebWorkerEnabled"
+		"pixelFlowTeamWebWorkerEnabled",
+		"pixelFlowWorkerPlatforms"
 	]);
 	return {
 		relayUrl: TEAM_TASKBOX_BASE_URL,
 		deviceToken: typeof values.pixelFlowTeamWebWorkerDeviceToken === "string" ? values.pixelFlowTeamWebWorkerDeviceToken.trim() : "",
 		workerId: typeof values.pixelFlowTeamWebWorkerId === "string" ? values.pixelFlowTeamWebWorkerId.trim() : "",
+		platforms: Array.isArray(values.pixelFlowWorkerPlatforms) ? webProviders.filter((p) => values.pixelFlowWorkerPlatforms.includes(p)) : ["chatgpt"],
 		enabled: values.pixelFlowTeamWebWorkerEnabled === true
 	};
 }
@@ -6169,7 +6598,7 @@ async function failActiveTeamWebJob(reason, detail, expected) {
 	if (!job) return;
 	await teamWebWorkerRequest(`/jobs/${job.id}/fail`, {
 		method: "POST",
-		body: JSON.stringify({ error: detail || "ChatGPT 网页执行失败" })
+		body: JSON.stringify({ error: detail || "网页生图执行失败" })
 	}).catch(() => void 0);
 	if (activeTeamWebJobs.get(expected.job.id) !== expected) return;
 	if ([
@@ -6200,7 +6629,7 @@ async function completeActiveTeamWebJob(message) {
 	});
 }
 async function deliverTeamWebJob(message, active) {
-	if (!active || !Array.isArray(message.images) || message.images.length === 0) throw new Error("ChatGPT 已结束，但没有取得生成图片");
+	if (!active || !Array.isArray(message.images) || message.images.length === 0) throw new Error("网页任务已结束，但没有取得生成图片");
 	const generatedAt = Date.now();
 	const generationStartedAt = active.generationStartedAt ?? active.submittedAt ?? active.startedAt;
 	await teamWebWorkerRequest(`/jobs/${active.job.id}/generated`, {
@@ -6250,9 +6679,11 @@ async function handleTeamWebPageTaskMessage(message, senderTab) {
 	const key = activeTeamWebKey(active);
 	if (!key || !tabRegistry.ownsTab(key, senderTab?.id)) return false;
 	if (message.type !== "TASK_RESULT" && teamWebDeliveries.has(message.taskId)) return true;
-	const conversationUrl = resolveTaskConversationUrl(message, senderTab?.url);
+	const provider = asWebProvider(active.job.webProvider);
+	if (isStudio(provider) && message.studioRun !== active.job.id) return false;
+	const conversationUrl = resolveBrowserTaskConversationUrl(message, senderTab?.url, provider);
 	if (conversationUrl) {
-		tabRegistry.updateConversation(key, conversationUrl);
+		tabRegistry.updateConversation(key, conversationUrl, provider);
 		active.conversationUrl = conversationUrl;
 	}
 	if (message.type === "TASK_STATUS") {
@@ -6261,6 +6692,8 @@ async function handleTeamWebPageTaskMessage(message, senderTab) {
 		if (pending) {
 			browserTaskMessages.set(key, {
 				...pending,
+				...provider === "gemini" && conversationUrl ? { expectedConversationUrl: conversationUrl } : {},
+				...studioProgress(message),
 				phase,
 				submittedAt: phase === "submitted" ? pending.submittedAt ?? Date.now() : pending.submittedAt
 			});
@@ -6307,15 +6740,20 @@ async function startActiveTeamWebJob(active) {
 	if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
 	lastBrowserLaunchAt = Date.now();
 	const images = await downloadTeamWebInputs(active.job);
-	const mapped = await tabRegistry.ensure(key, active.conversationUrl);
+	const provider = asWebProvider(active.job.webProvider);
+	const mapped = isStudio(provider) ? await tabRegistry.fresh(key, provider) : await tabRegistry.ensure(key, active.conversationUrl, provider);
 	await rememberActiveTab(key, mapped.tabId);
 	await waitForTabReady(mapped.tabId);
 	const message = {
 		type: "EXECUTE_IN_CHATGPT",
+		browserProvider: provider,
+		tabId: mapped.tabId,
+		studioRun: active.job.id,
+		ratio: active.job.ratio ?? "auto",
 		projectId: TEAM_WEB_PROJECT_ID,
 		taskId: active.job.id,
 		expectedConversationUrl: active.conversationUrl,
-		prompt: appendAspectRatioPrompt(active.job.prompt, active.job.ratio ?? "auto"),
+		prompt: isStudio(provider) ? active.job.prompt : appendAspectRatioPrompt(active.job.prompt, active.job.ratio ?? "auto"),
 		images,
 		expectsImages: true,
 		startedAt: active.startedAt,
@@ -6324,6 +6762,8 @@ async function startActiveTeamWebJob(active) {
 	browserTaskMessages.set(key, recoveryMessage(message));
 	await saveBrowserTaskMessages();
 	scheduleBrowserResultRecoveryAlarm();
+	if (isStudio(provider)) return connectStudio(mapped.tabId, message);
+	if (provider === "gemini") return sendWithCurrentGeminiAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message);
 	await sendWithCurrentChatGptAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message, { refreshTab: message.phase === "preparing_tab" && tabRegistry.canReloadTab(key, mapped.tabId) ? () => reloadTabAndWait(mapped.tabId) : void 0 });
 }
 async function teamWebWorkerTick() {
@@ -6367,14 +6807,9 @@ async function teamWebWorkerTickOnce() {
 			return;
 		}
 		const key = activeTeamWebKey(expected);
-		if (!browserTaskMessages.has(key) && !concreteChatGptConversationUrl(expected.conversationUrl)) {
-			await failActiveTeamWebJob("worker_interrupted", "网页生图机在建立 ChatGPT 对话前被中断，请重新运行该任务", expected);
-			continue;
-		}
-		if (!concreteChatGptConversationUrl(expected.conversationUrl)) {
-			await startActiveTeamWebJob(expected).catch(async (error) => {
-				await failActiveTeamWebJob("start_error", error instanceof Error ? error.message : String(error), expected);
-			});
+		const provider = asWebProvider(expected.job.webProvider);
+		if (!browserTaskMessages.has(key) && (isStudio(provider) || !concreteBrowserConversationUrl(expected.conversationUrl, provider))) {
+			await failActiveTeamWebJob("worker_interrupted", "网页生图机在确认结果前被中断，未自动重复提交", expected);
 			continue;
 		}
 		await teamWebWorkerRequest(`/jobs/${expected.job.id}/heartbeat`, {
@@ -6383,13 +6818,23 @@ async function teamWebWorkerTickOnce() {
 		}).catch(() => void 0);
 	}
 	let localBrowserRunning = 0;
-	for (const key of queue.running) if (await taskGenerationMode(key) === "browser") localBrowserRunning += 1;
+	const localPlatforms = /* @__PURE__ */ new Set();
+	for (const key of queue.running) {
+		const mode = await taskGenerationMode(key);
+		if (isLocalWebMode(mode)) {
+			localBrowserRunning += 1;
+			localPlatforms.add(mode);
+		}
+	}
 	while (activeTeamWebJobs.size + localBrowserRunning < TEAM_WEB_MAX_CONCURRENCY) {
+		const platforms = settings.platforms.filter((p) => !isStudio(p) || !localPlatforms.has(p) && ![...browserTaskMessages.values()].some((m) => m.browserProvider === p));
+		if (!platforms.length) break;
 		const claimed = await teamWebWorkerRequest("/claim", {
 			method: "POST",
 			body: JSON.stringify({
 				supportsBundle: true,
-				supportsStorage: true
+				supportsStorage: true,
+				webProviders: platforms
 			})
 		});
 		if (!claimed.job || activeTeamWebJobs.has(claimed.job.id)) break;
@@ -6400,6 +6845,10 @@ async function teamWebWorkerTickOnce() {
 		};
 		activeTeamWebJobs.set(expected.job.id, expected);
 		await saveActiveTeamWebJobs();
+		if (!platforms.includes(claimed.job.webProvider ?? "chatgpt")) {
+			await failActiveTeamWebJob("platform_mismatch", "任务平台与本机接单设置不符", expected);
+			break;
+		}
 		await startActiveTeamWebJob(expected).catch(async (error) => {
 			await failActiveTeamWebJob("start_error", error instanceof Error ? error.message : String(error), expected);
 		});
@@ -6638,6 +7087,10 @@ async function executeTeamTask(projectId, taskId, project, task) {
 			jobId = (await submitTeamGatewayJob({
 				requestId: submissionRunId,
 				...request,
+				...task.generationMode === "team_web" ? {
+					webProvider: asWebProvider(task.webProvider),
+					prompt: task.prompt
+				} : {},
 				imageModel: task.teamImageModel === "sunburst" ? "sunburst" : "flare",
 				provider: task.generationMode === "team_web" ? "chatgpt_web" : "codex_cloud"
 			}, jobId, async (createdJobId) => {
@@ -6710,6 +7163,94 @@ async function executeTeamTask(projectId, taskId, project, task) {
 		});
 	}
 }
+async function upgradeGeminiImage(projectId, taskId) {
+	await startupRecoveryReady;
+	const run = await taskRunRepository.latest(projectId, taskId);
+	const url = concreteBrowserConversationUrl(run?.conversationUrl, "gemini");
+	if (!url || run.provider !== "gemini" || run.status !== "completed") throw new Error("没有可读取的 Gemini 对话");
+	const original = (await projectRepository.loadProject(projectId))?.graph.nodes.filter((n) => n.kind === "result" && n.taskId === taskId).at(-1);
+	if (!original) throw new Error("没有可更新的 Gemini 结果");
+	const tab = await chrome.tabs.create({
+		url,
+		active: false
+	});
+	try {
+		await waitForTabReady(tab.id);
+		if (!(await chrome.tabs.sendMessage(tab.id, {
+			type: "WAIT_GEMINI_ORIGINAL",
+			projectId,
+			taskId
+		}))?.ready) throw new Error("Gemini 未提供可匹配的完整尺寸下载");
+		const payload = await readGeminiOriginal(tab.id, 0, url);
+		const blob = decodeBase64(payload.base64, payload.mimeType);
+		const currentBitmap = await createImageBitmap(await projectRepository.loadAsset(original.assetId));
+		const next = await createImageBitmap(blob);
+		const valid = next.width >= currentBitmap.width && next.height >= currentBitmap.height;
+		currentBitmap.close();
+		next.close();
+		if (!valid) throw new Error("下载尺寸小于现有图片");
+		await projectWrites.run(projectId, () => projectRepository.mutateGenerationState(projectId, async (current) => {
+			const live = await taskRunRepository.latest(projectId, taskId);
+			const result = current.graph.nodes.find((n) => n.id === original.id);
+			if (live?.id !== run.id || result?.assetId !== original.assetId) throw new Error("任务或结果已变更，停止更新");
+			result.assetId = await projectRepository.saveAsset(blob);
+			const task = current.graph.nodes.find((n) => n.id === taskId);
+			if (task) task.statusDetail = void 0;
+			await taskRunRepository.advance(live.id, "completed", { detail: null });
+			return current;
+		}));
+		await broadcast({
+			type: "TASK_STATUS",
+			projectId,
+			taskId,
+			persisted: true
+		});
+		return {
+			width: payload.width,
+			height: payload.height,
+			bytes: blob.size,
+			mimeType: blob.type
+		};
+	} finally {
+		await chrome.tabs.remove(tab.id).catch(() => {});
+	}
+}
+async function recoverMidjourneyImages(projectId, taskId) {
+	await startupRecoveryReady;
+	const key = createTaskScopeKey(projectId, taskId);
+	const runs = await taskRunRepository.list(projectId, taskId);
+	const run = runs.at(-1);
+	const url = recoverableMidjourneyUrl(runs);
+	if (!url) throw new Error("没有可恢复的 Midjourney 记录");
+	const matchesCard = (project) => project?.graph.nodes.some((n) => n.id === taskId && n.generationMode === "midjourney" && n.conversationUrl === url);
+	if (!matchesCard(await projectRepository.loadProject(projectId))) throw new Error("任务已变更，停止恢复");
+	const recordId = new URL(url).pathname.split("/")[2];
+	const tab = await chrome.tabs.create({
+		url,
+		active: false
+	});
+	let images;
+	try {
+		await waitForTabReady(tab.id);
+		images = await midjourneyImages(recordId, tab.id);
+	} finally {
+		await chrome.tabs.remove(tab.id).catch(() => {});
+	}
+	await updateScheduler(async () => {
+		const current = await taskRunRepository.latest(projectId, taskId);
+		const project = await projectRepository.loadProject(projectId);
+		if (!matchesCard(project) || current?.id !== run.id || current.status !== run.status || queue.running.includes(key) || queue.waiting.includes(key)) throw new Error("任务已变更，停止恢复");
+		await startTaskRun(projectId, taskId);
+		await persistAndBroadcast({
+			type: "TASK_RESULT",
+			projectId,
+			taskId,
+			conversationUrl: url,
+			images,
+			responseText: ""
+		});
+	});
+}
 async function executeTask(projectId, taskId) {
 	const key = createTaskScopeKey(projectId, taskId);
 	try {
@@ -6741,7 +7282,7 @@ async function executeTask(projectId, taskId) {
 			clearApiJobId: true
 		});
 		const provider = localWebProvider(runtimeTask.generationMode);
-		const mapped = await tabRegistry.ensure(key, runtimeTask.conversationUrl, provider);
+		const mapped = isStudio(provider) ? await tabRegistry.fresh(key, provider) : await tabRegistry.ensure(key, runtimeTask.conversationUrl, provider);
 		await rememberActiveTab(key, mapped.tabId);
 		await persistAndBroadcast({
 			type: "TASK_STATUS",
@@ -6750,15 +7291,19 @@ async function executeTask(projectId, taskId) {
 			status: "sending"
 		});
 		await waitForTabReady(mapped.tabId);
-		await tabRegistry.assertExpected(mapped.tabId, runtimeTask.conversationUrl, provider);
+		await tabRegistry.assertExpected(mapped.tabId, isStudio(provider) ? void 0 : runtimeTask.conversationUrl, provider);
 		const request = await prepareTaskRequest(project, taskId, runtimeTask);
+		if (isStudio(provider) && (!queue.running.includes(key) || !tabRegistry.ownsTab(key, mapped.tabId))) return;
 		const message = {
 			type: provider === "gemini" ? "EXECUTE_IN_GEMINI" : "EXECUTE_IN_CHATGPT",
 			browserProvider: provider,
 			projectId,
 			taskId,
-			expectedConversationUrl: runtimeTask.conversationUrl,
-			prompt: request.prompt,
+			expectedConversationUrl: isStudio(provider) ? void 0 : runtimeTask.conversationUrl,
+			tabId: mapped.tabId,
+			studioRun: latestRun?.id,
+			ratio: request.ratio,
+			prompt: isStudio(provider) ? task.prompt : request.prompt,
 			images: request.images,
 			expectsImages: true,
 			startedAt: Date.now(),
@@ -6767,13 +7312,16 @@ async function executeTask(projectId, taskId) {
 		browserTaskMessages.set(key, recoveryMessage(message));
 		await saveBrowserTaskMessages();
 		scheduleBrowserResultRecoveryAlarm();
-		if (provider === "gemini") await sendWithCurrentGeminiAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message);
+		if (isStudio(provider)) await connectStudio(mapped.tabId, message);
+		else if (provider === "gemini") await sendWithCurrentGeminiAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message);
 		else await sendWithCurrentChatGptAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message, { refreshTab: message.phase === "preparing_tab" && tabRegistry.canReloadTab(key, mapped.tabId) ? () => reloadTabAndWait(mapped.tabId) : void 0 });
 	} catch (error) {
 		const reason = error instanceof ConversationUnavailableError ? "conversation_unavailable" : error instanceof ChatGptAdapterReconnectError ? "adapter_reconnect_failed" : "selector_missing";
 		if (!await updateScheduler(async () => {
 			if (!queue.running.includes(key)) return false;
 			queue = fail(queue, key, reason);
+			browserTaskMessages.delete(key);
+			await saveBrowserTaskMessages();
 			pendingScopes.delete(key);
 			await removeActiveScope(key);
 			return true;
@@ -6792,7 +7340,7 @@ async function startWaitingTasks() {
 	const state = await chrome.storage.session.get("activeTaskScopes");
 	const active = new Map(Array.isArray(state.activeTaskScopes) ? state.activeTaskScopes : []);
 	for (const key of running) {
-		if (active.has(key)) continue;
+		if (active.has(key) || browserTaskMessages.has(key)) continue;
 		const scope = pendingScopes.get(key);
 		if (!scope) continue;
 		if (isLocalWebMode(await taskGenerationMode(key))) {
@@ -6814,8 +7362,13 @@ async function taskGenerationMode(key) {
 async function advanceQueueByMode() {
 	let slots = Math.max(0, 5 - queue.running.length);
 	if (!slots || !queue.waiting.length) return;
+	const busyStudios = new Set([...activeTeamWebJobs.values()].map((a) => a.job.webProvider));
 	let browserRunning = activeTeamWebJobs.size;
-	for (const key of queue.running) if (isLocalWebMode(await taskGenerationMode(key))) browserRunning += 1;
+	for (const key of queue.running) {
+		const runningMode = await taskGenerationMode(key);
+		if (isStudio(runningMode)) busyStudios.add(runningMode);
+		if (isLocalWebMode(runningMode)) browserRunning += 1;
+	}
 	const promoted = [];
 	const waiting = [];
 	for (const key of queue.waiting) {
@@ -6828,6 +7381,11 @@ async function advanceQueueByMode() {
 			waiting.push(key);
 			continue;
 		}
+		if (isStudio(mode) && busyStudios.has(mode)) {
+			waiting.push(key);
+			continue;
+		}
+		if (isStudio(mode)) busyStudios.add(mode);
 		promoted.push(key);
 		slots -= 1;
 		if (isLocalWebMode(mode)) browserRunning += 1;
@@ -6889,7 +7447,7 @@ async function deleteProjectFast(projectId) {
 	};
 }
 async function reconcileSchedulerSnapshot() {
-	await schedulerReady;
+	await Promise.all([schedulerReady, teamWebWorkerReady]);
 	const liveScopes = /* @__PURE__ */ new Map();
 	const interruptedBrowserTasks = [];
 	for (const project of await projectRepository.listProjects()) {
@@ -6898,7 +7456,7 @@ async function reconcileSchedulerSnapshot() {
 			if (task.kind !== "task" || task.upscale) continue;
 			const runtime = resolveTaskRuntime(task, latestRuns.get(task.id));
 			if (!runtime.active) continue;
-			if (isLocalWebMode(task.generationMode) && runtime.status !== "queued" && !concreteBrowserConversationUrl(runtime.conversationUrl, localWebProvider(task.generationMode))) {
+			if (isLocalWebMode(task.generationMode) && runtime.status !== "queued" && (isStudio(task.generationMode) ? !browserTaskMessages.get(createTaskScopeKey(project.id, task.id))?.tabId : !concreteBrowserConversationUrl(runtime.conversationUrl, localWebProvider(task.generationMode)))) {
 				interruptedBrowserTasks.push({
 					projectId: project.id,
 					taskId: task.id
@@ -6932,7 +7490,7 @@ async function reconcileSchedulerSnapshot() {
 		type: "TASK_ERROR",
 		...task,
 		reason: "browser_interrupted",
-		detail: "ChatGPT任务在建立可恢复对话前被中断，请重新运行"
+		detail: "网页任务中断，请先检查平台生成记录，未自动重复提交"
 	});
 }
 async function recoverInterruptedApiTasks() {
@@ -7076,13 +7634,28 @@ async function reconcileCompletedApiTasks() {
 	}
 	if (activeApiJobs === 0) await chrome.alarms.clear(API_RECOVERY_ALARM);
 }
+function studioProgress(message) {
+	if (message.browserProvider === "gemini" && Number.isInteger(message.previousResponseCount)) return {
+		previousResponseCount: message.previousResponseCount,
+		previousImages: message.previousImages
+	};
+	if (!isStudio(message.browserProvider)) return {};
+	return {
+		baseline: message.baseline,
+		recordId: message.recordId,
+		expectedCount: message.expectedCount
+	};
+}
 async function handlePageTaskMessage(message, senderTab) {
 	if (message.projectId === TEAM_WEB_PROJECT_ID) return handleTeamWebPageTaskMessage(message, senderTab);
 	await schedulerReady;
 	const key = createTaskScopeKey(message.projectId, message.taskId);
 	const task = (await projectRepository.loadProject(message.projectId))?.graph.nodes.find((node) => node.id === message.taskId && node.kind === "task");
 	const provider = localWebProvider(task?.generationMode);
-	if (!tabRegistry.ownsTab(key, senderTab?.id)) {
+	const ownsTab = tabRegistry.ownsTab(key, senderTab?.id);
+	if (isStudio(provider) && (!ownsTab || !message.studioRun || message.studioRun !== browserTaskMessages.get(key)?.studioRun)) return false;
+	if (message.studioRun && message.browserProvider !== provider) return false;
+	if (!ownsTab) {
 		const run = task ? await taskRunRepository.latest(message.projectId, message.taskId) : void 0;
 		const expectedUrl = concreteBrowserConversationUrl(run?.conversationUrl ?? task?.conversationUrl, provider);
 		if (!task || !run || isTerminalRunStatus(run.status) || !senderTab?.id || !expectedUrl || !expectedBrowserConversationMatches(senderTab.url, expectedUrl, provider)) return false;
@@ -7097,6 +7670,7 @@ async function handlePageTaskMessage(message, senderTab) {
 			if (!run || isTerminalRunStatus(run.status)) return false;
 		}
 		const recoveryMessageState = browserTaskMessages.get(key);
+		if (isStudio(provider) && message.studioRun !== recoveryMessageState?.studioRun) return false;
 		if (message.type === "TASK_ERROR" && recoveryMessageState?.phase === "submitted" && !message.recovery) return true;
 		if (message.type === "TASK_STATUS") {
 			const pendingMessage = browserTaskMessages.get(key);
@@ -7109,6 +7683,8 @@ async function handlePageTaskMessage(message, senderTab) {
 				const phase = message.status === "generating" ? "submitted" : message.status;
 				browserTaskMessages.set(key, {
 					...pendingMessage,
+					...provider === "gemini" && conversationUrl ? { expectedConversationUrl: conversationUrl } : {},
+					...studioProgress(message),
 					phase,
 					submittedAt: phase === "submitted" ? pendingMessage.submittedAt ?? Date.now() : pendingMessage.submittedAt
 				});
@@ -7123,6 +7699,7 @@ async function handlePageTaskMessage(message, senderTab) {
 		else if (message.type === "TASK_ERROR") queue = fail(queue, key, message.reason);
 		else return true;
 		if (message.type === "TASK_RESULT" || message.type === "TASK_ERROR") {
+			if (isStudio(provider) && message.type === "TASK_ERROR" && recoveryMessageState?.phase !== "submitted") await tabRegistry.hibernate(key);
 			pendingScopes.delete(key);
 			browserTaskMessages.delete(key);
 			resumedBrowserUrls.delete(key);
@@ -7194,6 +7771,70 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 	})().catch(() => {});
 });
 chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
+	if (raw?.type === "GEMINI_ORIGINAL") {
+		const key = createTaskScopeKey(raw.projectId, raw.taskId);
+		const active = browserTaskMessages.get(key);
+		const url = concreteBrowserConversationUrl(sender.tab?.url, "gemini");
+		if (active?.browserProvider !== "gemini" || !tabRegistry.ownsTab(key, sender.tab?.id) || !url || !Number.isInteger(raw.index) || raw.index < 0 || raw.index > 9) return false;
+		readGeminiOriginal(sender.tab.id, raw.index, url).then(sendResponse, (error) => sendResponse({ error: String(error) }));
+		return true;
+	}
+	if (raw?.type === "UPGRADE_GEMINI" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
+		upgradeGeminiImage(raw.projectId, raw.taskId).then((result) => sendResponse({
+			accepted: true,
+			...result
+		}), (error) => sendResponse({
+			accepted: false,
+			error: String(error)
+		}));
+		return true;
+	}
+	if (raw?.type === "RECOVER_MJ_IMAGES" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
+		recoverMidjourneyImages(raw.projectId, raw.taskId).then(() => sendResponse({ accepted: true }), (error) => sendResponse({
+			accepted: false,
+			error: String(error)
+		}));
+		return true;
+	}
+	if (raw?.type === "WEB_IMG_STATUS" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
+		Promise.all([
+			teamWebWorkerSettings(),
+			teamGatewaySettings().catch(() => null),
+			schedulerReady
+		]).then(([settings, team]) => sendResponse({
+			version: 22,
+			canvasActive: sender.tab?.active,
+			memberConfigured: Boolean(team),
+			paired: Boolean(settings.deviceToken && settings.workerId),
+			enabled: settings.enabled,
+			platforms: settings.platforms,
+			webJobs: activeTeamWebJobs.size,
+			activeTabs: browserTaskMessages.size,
+			running: queue.running.length,
+			waiting: queue.waiting.length
+		}));
+		return true;
+	}
+	if (raw?.type === "STUDIO_READY") {
+		const key = createTaskScopeKey(raw.projectId, raw.taskId);
+		const active = browserTaskMessages.get(key);
+		if (!active || !isStudio(active.browserProvider) || !tabRegistry.ownsTab(key, sender.tab?.id) || !active.recordId || active.studioRun !== raw.studioRun || raw.recordId !== active.recordId) return false;
+		const deliver = async () => {
+			const images = active.browserProvider === "midjourney" ? await midjourneyImages(active.recordId, sender.tab.id) : await Promise.all(raw.sources.map((src) => studioImage("jimeng", src, active.recordId)));
+			if (!images.length) throw new Error("生成记录中没有成图");
+			return handlePageTaskMessage({
+				...raw,
+				type: "TASK_RESULT",
+				images,
+				browserProvider: active.browserProvider
+			}, sender.tab);
+		};
+		deliver().then((accepted) => sendResponse({ accepted }), (error) => sendResponse({
+			accepted: false,
+			error: String(error)
+		}));
+		return true;
+	}
 	if (raw?.type === "TEAM_WEB_WORKER_SETTINGS_CHANGED") {
 		sendResponse({ accepted: true });
 		teamWebWorkerTick();

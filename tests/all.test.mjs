@@ -32,3 +32,5 @@ import "./image-upscale.test.mjs";
 import "./upscale-command.test.mjs";
 
 import "./upscale-mcp.test.mjs";
+
+import "./studio.test.mjs";

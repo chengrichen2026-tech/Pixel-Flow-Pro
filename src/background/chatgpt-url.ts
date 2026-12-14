@@ -11,7 +11,24 @@ export const expectedChatGptConversationMatches = (actualUrl?: string, expectedU
   actualUrl?.startsWith("https://chatgpt.com/") === true
   && comparableChatGptUrl(actualUrl) === comparableChatGptUrl(expectedUrl);
 
-export type BrowserProvider = "chatgpt" | "gemini";
+export type BrowserProvider = import("../types.ts").WebProvider;
+
+export const isStudio = (provider: BrowserProvider) => provider === "jimeng" || provider === "midjourney";
+export const studioHome = (provider: BrowserProvider) => provider === "jimeng"
+  ? "https://jimeng.jianying.com/ai-tool/home?type=image" : "https://www.midjourney.com/imagine";
+
+function studioUrl(url: string | undefined, provider: BrowserProvider): string | undefined {
+  if (!url) return;
+  try {
+    const parsed = new URL(url);
+    if (parsed.username || parsed.password || parsed.origin !== new URL(studioHome(provider)).origin) return;
+    if (provider === "jimeng") {
+      const workspace = parsed.searchParams.get("workspace");
+      if (parsed.pathname === "/ai-tool/generate" && workspace && /^\d+$/.test(workspace))
+        return parsed.origin + parsed.pathname + "?workspace=" + workspace;
+    } else if (/^\/jobs\/[a-f0-9-]{36}$/.test(parsed.pathname)) return parsed.origin + parsed.pathname;
+  } catch { return; }
+}
 
 export const safeGeminiUrl = (url?: string): string =>
   url?.startsWith("https://gemini.google.com/app") ? url : "https://gemini.google.com/app";
@@ -39,13 +56,17 @@ export function concreteGeminiConversationUrl(url?: string): string | undefined 
 }
 
 export const safeBrowserUrl = (url: string | undefined, provider: BrowserProvider): string =>
+  isStudio(provider) ? studioUrl(url, provider) ?? studioHome(provider) :
   provider === "gemini" ? safeGeminiUrl(url) : safeChatGptUrl(url);
 
 export const expectedBrowserConversationMatches = (actualUrl: string | undefined, expectedUrl: string | undefined, provider: BrowserProvider): boolean =>
-  provider === "gemini" ? expectedGeminiConversationMatches(actualUrl, expectedUrl) : expectedChatGptConversationMatches(actualUrl, expectedUrl);
+  isStudio(provider) ? Boolean(actualUrl && (studioUrl(expectedUrl, provider)
+    ? studioUrl(actualUrl, provider) === studioUrl(expectedUrl, provider)
+    : actualUrl.split(/[?#]/)[0] === studioHome(provider).split("?")[0] || studioUrl(actualUrl, provider)))
+    : provider === "gemini" ? expectedGeminiConversationMatches(actualUrl, expectedUrl) : expectedChatGptConversationMatches(actualUrl, expectedUrl);
 
 export const concreteBrowserConversationUrl = (url: string | undefined, provider: BrowserProvider): string | undefined =>
-  provider === "gemini" ? concreteGeminiConversationUrl(url) : concreteChatGptConversationUrl(url);
+  isStudio(provider) ? studioUrl(url, provider) : provider === "gemini" ? concreteGeminiConversationUrl(url) : concreteChatGptConversationUrl(url);
 
 export function concreteChatGptConversationUrl(url?: string): string | undefined {
   if (!url?.startsWith("https://chatgpt.com/")) return undefined;
@@ -72,6 +93,7 @@ export function resolveBrowserTaskConversationUrl(
   senderUrl: string | undefined,
   provider: BrowserProvider
 ): string | undefined {
+  if (isStudio(provider)) return studioUrl(message.conversationUrl, provider) ?? studioUrl(senderUrl, provider);
   if (provider === "chatgpt") return resolveTaskConversationUrl(message, senderUrl);
   if (message.type === "TASK_ERROR" && message.reason === "conversation_unavailable") return undefined;
   return concreteGeminiConversationUrl(message.conversationUrl)

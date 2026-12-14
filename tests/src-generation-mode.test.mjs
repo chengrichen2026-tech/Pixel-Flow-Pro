@@ -20,13 +20,13 @@ test("rebuilt tasks own generation mode instead of requiring DOM injection", asy
   assert.match(app, /<option value="gpt_web">Web-img<\/option>/);
   assert.match(app, /<option value="team_cloud">Team Cloud<\/option>/);
   assert.match(app, /<option value="api">API<\/option>/);
-  assert.match(app, /n\.generationMode==='api'\?'api':n\.generationMode==='team'\?'team':n\.generationMode==='team_web'\?'team_web':n\.generationMode==='gemini'\?'gemini':'browser'/);
+  assert.match(app, /persistedMode:GenerationMode=n\.generationMode\?\?'browser'/);
   assert.match(app, /generationProvider\(mode\),webLocation=gptWebLocation\(mode\)/);
-  assert.match(app, /generationModeForProvider\('gpt_web',next\)/);
+  assert.match(app, /generationModeForProvider\('gpt_web',next,chosen\)/);
   assert.match(app, /aria-label="Web-img 执行方式"/);
-  assert.match(app, /gptWebLocationsForTask\(Boolean\(n\.upscale\)\)/);
-  assert.match(app, /webLocations\.map\(\(value:GptWebLocation\)/);
-  assert.match(app, /value==='local'\?'GPT':value==='team'\?'Gpt-T':'Gemini'/);
+  assert.match(app, /role="switch" aria-label="团队执行" aria-checked=\{webLocation==='team'\}/);
+  assert.match(app, /webProviders\.filter\(value=>!n\.upscale\|\|value==='chatgpt'\)/);
+  assert.match(app, /changeWebLocation\(webLocation,value\)/);
   assert.match(app, /className="task-segmented-toggle"/);
   assert.match(app, /value==='flare'\?'Flare':'Sunburst'/);
   assert.match(app, /aria-label="Team Cloud 模型"/);
@@ -49,7 +49,7 @@ test("rebuilt mode switching preserves production safety rules", async () => {
   assert.match(app, /pendingSettingsSave\.current=saving;await saving/);
   assert.match(app, /const run=async\(\)=>\{setConfigurationError\(''\);await pendingSettingsSave\.current/);
   assert.match(app, /let currentTask=useStore\.getState\(\)\.project/);
-  assert.match(app, /currentTask\?\.generationMode==='team'\?'team':currentTask\?\.generationMode==='team_web'\?'team_web':currentTask\?\.generationMode==='gemini'\?'gemini':'browser'/);
+  assert.match(app, /currentMode:GenerationMode=currentTask\?\.generationMode\?\?'browser'/);
 });
 
 test("task cards expose explicit cancel, retry and cloud recovery actions", async () => {

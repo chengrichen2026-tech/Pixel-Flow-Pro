@@ -29,6 +29,10 @@ import { base64ToBytes, bytesToBase64, decodeBase64, sha256Hex } from "./binary"
 import { CHATGPT_ADAPTER_VERSION, isExtensionMessage } from "./protocol";
 import { concreteBrowserConversationUrl, concreteChatGptConversationUrl, expectedBrowserConversationMatches, expectedChatGptConversationMatches, resolveBrowserTaskConversationUrl, resolveTaskConversationUrl } from "./chatgpt-url";
 import { ChatGptAdapterReconnectError, probeAdapter, sendWithCurrentChatGptAdapter } from "./chatgpt-adapter-bridge";
+import { readGeminiOriginal } from "./gemini-original";
+import { connectStudio, studioImage, midjourneyImages, recoverableMidjourneyUrl, shouldRefreshMidjourney } from "./studio-bridge";
+import { isStudio } from "./chatgpt-url";
+import { asWebProvider, webProviders } from "../domain/generation-ui";
 import { probeGeminiAdapter, sendWithCurrentGeminiAdapter } from "./gemini-adapter-bridge";
 import { TaskTabGrouper } from "./task-tab-grouper";
 import { ConversationUnavailableError, TabRegistry } from "./tab-registry";
@@ -57,9 +61,9 @@ var resumedBrowserUrls = /* @__PURE__ */ new Map();
 var browserRecoveryReloadedAt = /* @__PURE__ */ new Map();
 var lastBrowserLaunchAt = 0;
 var startupRecoveryReady = Promise.resolve();
-const localWebProvider = (mode) => mode === "gemini" ? "gemini" : "chatgpt";
-const isLocalWebMode = (mode) => mode === "browser" || mode === "gemini";
-const normalizedGenerationMode = (mode) => mode === "api" ? "api" : mode === "team" ? "team" : mode === "team_web" ? "team_web" : mode === "gemini" ? "gemini" : "browser";
+const localWebProvider = (mode) => isStudio(mode) ? mode : mode === "gemini" ? "gemini" : "chatgpt";
+const isLocalWebMode = (mode) => mode === "browser" || mode === "gemini" || isStudio(mode);
+const normalizedGenerationMode = (mode) => isStudio(mode) ? mode : mode === "api" ? "api" : mode === "team" ? "team" : mode === "team_web" ? "team_web" : mode === "gemini" ? "gemini" : "browser";
 var schedulerReady = chrome.storage.session.get(["schedulerState", "activeTaskTabs", "browserTaskMessages"]).then(async ({ schedulerState, activeTaskTabs, browserTaskMessages: storedBrowserTaskMessages }) => {
   const restored = restoreQueueSnapshot(schedulerState);
   queue = restored.queue;
@@ -86,6 +90,16 @@ var schedulerReady = chrome.storage.session.get(["schedulerState", "activeTaskTa
       const runtime = resolveTaskRuntime(task, latestRuns.get(task.id));
       if (!runtime.active || !["sending", "submitted", "generating", "delivering"].includes(runtime.status)) continue;
       const provider = localWebProvider(task.generationMode);
+      if (isStudio(provider)) {
+        const key = createTaskScopeKey(project.id, task.id);
+        const saved = browserTaskMessages.get(key);
+        if (saved?.studioRun === latestRuns.get(task.id)?.id && saved?.tabId) {
+          tabRegistry.map(key, saved.tabId, saved.expectedConversationUrl, provider);
+          if (!queue.running.includes(key)) queue.running.push(key);
+          pendingScopes.set(key, {projectId:project.id,taskId:task.id});
+        } else browserTaskMessages.delete(key);
+        continue;
+      }
       const conversationUrl = concreteBrowserConversationUrl(runtime.conversationUrl, provider);
       if (!conversationUrl) continue;
       const key = createTaskScopeKey(project.id, task.id);
@@ -222,7 +236,8 @@ async function persistAndBroadcast(message) {
       await projectWrites.run(message.projectId,()=>upscaleController.finish(message.projectId,tileTask.upscaleParentId));
       await broadcast({type:'TASK_STATUS',projectId:message.projectId,taskId:tileTask.upscaleParentId,persisted:true});
     }
-    await broadcast({ ...message, persisted: true });
+    // The canvas reads saved assets from IndexedDB. Never broadcast four full-size files.
+    await broadcast({ type:message.type,projectId:message.projectId,taskId:message.taskId,persisted:true });
   }
 }
 async function reconcileTaskRunProjections() {
@@ -355,11 +370,19 @@ var teamWebWorkerReady = Promise.all([
   const restored = Array.isArray(stored[TEAM_WEB_ACTIVE_JOBS_STORAGE]) ? stored[TEAM_WEB_ACTIVE_JOBS_STORAGE] : stored[TEAM_WEB_ACTIVE_STORAGE] ? [stored[TEAM_WEB_ACTIVE_STORAGE]] : [];
   for (const active of restored.filter(item => item?.job?.id)) {
     activeTeamWebJobs.set(active.job.id, active);
-    const conversationUrl = concreteChatGptConversationUrl(active.conversationUrl);
+    const provider = asWebProvider(active.job.webProvider);
+    if (isStudio(provider)) {
+      const key = activeTeamWebKey(active);
+      const saved = browserTaskMessages.get(key);
+      if (saved?.tabId) tabRegistry.map(key, saved.tabId, saved.expectedConversationUrl, provider);
+      continue;
+    }
+    const conversationUrl = concreteBrowserConversationUrl(active.conversationUrl, provider);
     if (!conversationUrl) continue;
     const key = createTaskScopeKey(TEAM_WEB_PROJECT_ID, active.job.id);
     const message = recoveryMessage({
     type: "EXECUTE_IN_CHATGPT_V3",
+    browserProvider: provider,
     projectId: TEAM_WEB_PROJECT_ID,
     taskId: active.job.id,
     prompt: active.job.prompt,
@@ -371,7 +394,7 @@ var teamWebWorkerReady = Promise.all([
     phase: "submitted"
   });
     browserTaskMessages.set(key, message);
-    tabRegistry.map(key, void 0, conversationUrl);
+    tabRegistry.map(key, void 0, conversationUrl, provider);
   }
   if (activeTeamWebJobs.size) scheduleBrowserResultRecoveryAlarm();
 });
@@ -393,6 +416,28 @@ async function reconcileBrowserTaskResults() {
   }
   for (const [key, message] of browserTaskMessages) {
     if (!queue.running.includes(key) && ![...activeTeamWebJobs.values()].some(active => createTaskScopeKey(TEAM_WEB_PROJECT_ID, active.job.id) === key)) continue;
+    if (isStudio(message.browserProvider)) {
+      try {
+        const tab = await chrome.tabs.get(message.tabId);
+        if (!expectedBrowserConversationMatches(tab.url, undefined, message.browserProvider)) throw new Error("生图标签已离开目标站点");
+        if (message.phase !== "submitted" && Date.now() - message.startedAt > 150000) throw new Error("网页准备超时，请检查登录或上传状态，未自动重发");
+        if (Date.now() - message.startedAt > 20*60_000) throw new Error("网页生图等待超时，请先检查平台记录，未自动重发");
+        if (message.phase === "submitted" && tab.status === "complete") {
+          if (browserTaskMessages.get(key)!==message) continue;
+          if (shouldRefreshMidjourney(message,tab,Date.now())) {
+            message.feedRefreshed=true;
+            await saveBrowserTaskMessages();
+            if (browserTaskMessages.get(key)!==message || !tabRegistry.ownsTab(key,tab.id)) continue;
+            await reloadTabAndWait(tab.id);
+            if (browserTaskMessages.get(key)!==message) continue;
+          }
+          await connectStudio(message.tabId, message, true);
+        }
+      } catch (error) {
+        await handlePageTaskMessage({...message, type:"TASK_ERROR", reason:"studio_interrupted", recovery:true, detail:String(error)}, {id:message.tabId});
+      }
+      continue;
+    }
     try {
       const provider = message.browserProvider === "gemini" ? "gemini" : "chatgpt";
       const mapped = await tabRegistry.ensure(key, message.expectedConversationUrl, provider);
@@ -418,6 +463,9 @@ const TEAM_GATEWAY_CHUNK_CHARACTERS = 6e5;
 const TEAM_GATEWAY_CHUNK_PACE_MS = 250;
 async function submitTeamGatewayJob(input, existingJobId, onJobCreated) {
   const health = await teamGatewayRequest("/health");
+  if (input.webProvider && input.webProvider !== "chatgpt" && !(Number(health.protocolVersion) >= 11)) {
+    throw new Error("任务箱未升级到协议 v11，已停止提交以免错发到 GPT");
+  }
   if (Number(health.protocolVersion || 1) < 2) {
     const submitted = await teamGatewayRequest("/jobs", {
       method: "POST",
@@ -439,6 +487,7 @@ async function submitTeamGatewayJob(input, existingJobId, onJobCreated) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         requestId: input.requestId,
+        webProvider: input.webProvider,
         prompt: input.prompt,
         ratio: input.ratio,
         imageCount: images.length,
@@ -558,12 +607,14 @@ async function teamWebWorkerSettings() {
     "pixelFlowTeamWebWorkerRelayUrl",
     "pixelFlowTeamWebWorkerDeviceToken",
     "pixelFlowTeamWebWorkerId",
-    "pixelFlowTeamWebWorkerEnabled"
+    "pixelFlowTeamWebWorkerEnabled", "pixelFlowWorkerPlatforms"
   ]);
   const relayUrl = TEAM_TASKBOX_BASE_URL;
   const deviceToken = typeof values.pixelFlowTeamWebWorkerDeviceToken === "string" ? values.pixelFlowTeamWebWorkerDeviceToken.trim() : "";
   const workerId = typeof values.pixelFlowTeamWebWorkerId === "string" ? values.pixelFlowTeamWebWorkerId.trim() : "";
-  return { relayUrl, deviceToken, workerId, enabled: values.pixelFlowTeamWebWorkerEnabled === true };
+  const platforms = Array.isArray(values.pixelFlowWorkerPlatforms)
+    ? webProviders.filter(p => values.pixelFlowWorkerPlatforms.includes(p)) : ["chatgpt"];
+  return { relayUrl, deviceToken, workerId, platforms, enabled: values.pixelFlowTeamWebWorkerEnabled === true };
 }
 function teamWebWorkerErrorMessage(payload, status) {
   const message = typeof payload?.message === "string" ? payload.message.trim() : "";
@@ -692,7 +743,7 @@ async function failActiveTeamWebJob(reason, detail, expected) {
   if (!job) return;
   await teamWebWorkerRequest(`/jobs/${job.id}/fail`, {
     method: "POST",
-    body: JSON.stringify({ error: detail || "ChatGPT 网页执行失败" })
+    body: JSON.stringify({ error: detail || "网页生图执行失败" })
   }).catch(() => void 0);
   if (activeTeamWebJobs.get(expected.job.id) !== expected) return;
   if (["login_required", "verification_required", "usage_limited"].includes(reason)) {
@@ -722,7 +773,7 @@ async function completeActiveTeamWebJob(message) {
   });
 }
 async function deliverTeamWebJob(message, active) {
-  if (!active || !Array.isArray(message.images) || message.images.length === 0) throw new Error("ChatGPT 已结束，但没有取得生成图片");
+  if (!active || !Array.isArray(message.images) || message.images.length === 0) throw new Error("网页任务已结束，但没有取得生成图片");
   const generatedAt = Date.now();
   const generationStartedAt = active.generationStartedAt ?? active.submittedAt ?? active.startedAt;
   await teamWebWorkerRequest(`/jobs/${active.job.id}/generated`, {
@@ -773,16 +824,18 @@ async function handleTeamWebPageTaskMessage(message, senderTab) {
   const key = activeTeamWebKey(active);
   if (!key || !tabRegistry.ownsTab(key, senderTab?.id)) return false;
   if (message.type !== "TASK_RESULT" && teamWebDeliveries.has(message.taskId)) return true;
-  const conversationUrl = resolveTaskConversationUrl(message, senderTab?.url);
+  const provider = asWebProvider(active.job.webProvider);
+  if (isStudio(provider) && message.studioRun !== active.job.id) return false;
+  const conversationUrl = resolveBrowserTaskConversationUrl(message, senderTab?.url, provider);
   if (conversationUrl) {
-    tabRegistry.updateConversation(key, conversationUrl);
+    tabRegistry.updateConversation(key, conversationUrl, provider);
     active.conversationUrl = conversationUrl;
   }
   if (message.type === "TASK_STATUS") {
     const pending = browserTaskMessages.get(key);
     const phase = message.status === "generating" ? "submitted" : message.status;
     if (pending) {
-      browserTaskMessages.set(key, { ...pending, phase, submittedAt: phase === "submitted" ? pending.submittedAt ?? Date.now() : pending.submittedAt });
+      browserTaskMessages.set(key, { ...pending, ...(provider==="gemini" && conversationUrl ? {expectedConversationUrl:conversationUrl} : {}), ...studioProgress(message), phase, submittedAt: phase === "submitted" ? pending.submittedAt ?? Date.now() : pending.submittedAt });
       await saveBrowserTaskMessages();
     }
     if (activeTeamWebJobs.get(active.job.id) !== active) return true;
@@ -819,15 +872,20 @@ async function startActiveTeamWebJob(active) {
   if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
   lastBrowserLaunchAt = Date.now();
   const images = await downloadTeamWebInputs(active.job);
-  const mapped = await tabRegistry.ensure(key, active.conversationUrl);
+  const provider = asWebProvider(active.job.webProvider);
+  const mapped = isStudio(provider) ? await tabRegistry.fresh(key, provider) : await tabRegistry.ensure(key, active.conversationUrl, provider);
   await rememberActiveTab(key, mapped.tabId);
   await waitForTabReady(mapped.tabId);
   const message = {
     type: "EXECUTE_IN_CHATGPT",
+    browserProvider: provider,
+    tabId: mapped.tabId,
+    studioRun: active.job.id,
+    ratio: active.job.ratio ?? "auto",
     projectId: TEAM_WEB_PROJECT_ID,
     taskId: active.job.id,
     expectedConversationUrl: active.conversationUrl,
-    prompt: appendAspectRatioPrompt(active.job.prompt, active.job.ratio ?? "auto"),
+    prompt: isStudio(provider) ? active.job.prompt : appendAspectRatioPrompt(active.job.prompt, active.job.ratio ?? "auto"),
     images,
     expectsImages: true,
     startedAt: active.startedAt,
@@ -836,6 +894,8 @@ async function startActiveTeamWebJob(active) {
   browserTaskMessages.set(key, recoveryMessage(message));
   await saveBrowserTaskMessages();
   scheduleBrowserResultRecoveryAlarm();
+  if (isStudio(provider)) return connectStudio(mapped.tabId, message);
+  if (provider === "gemini") return sendWithCurrentGeminiAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message);
   await sendWithCurrentChatGptAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message, {
     refreshTab: message.phase === "preparing_tab" && tabRegistry.canReloadTab(key, mapped.tabId)
       ? () => reloadTabAndWait(mapped.tabId)
@@ -873,26 +933,32 @@ async function teamWebWorkerTickOnce() {
       return;
     }
     const key = activeTeamWebKey(expected);
-    if (!browserTaskMessages.has(key) && !concreteChatGptConversationUrl(expected.conversationUrl)) {
-      await failActiveTeamWebJob("worker_interrupted", "网页生图机在建立 ChatGPT 对话前被中断，请重新运行该任务", expected);
+    const provider = asWebProvider(expected.job.webProvider);
+    if (!browserTaskMessages.has(key) && (isStudio(provider) || !concreteBrowserConversationUrl(expected.conversationUrl, provider))) {
+      await failActiveTeamWebJob("worker_interrupted", "网页生图机在确认结果前被中断，未自动重复提交", expected);
       continue;
     }
-    if (!concreteChatGptConversationUrl(expected.conversationUrl)) {
-      await startActiveTeamWebJob(expected).catch(async (error) => {
-        await failActiveTeamWebJob("start_error", error instanceof Error ? error.message : String(error), expected);
-      });
-      continue;
-    }
+    // An active adapter already owns this job. A missing URL is not permission to submit twice.
     await teamWebWorkerRequest(`/jobs/${expected.job.id}/heartbeat`, { method: "POST", body: JSON.stringify({ phase: expected.phase }) }).catch(() => void 0);
   }
   let localBrowserRunning = 0;
-  for (const key of queue.running) if (await taskGenerationMode(key) === "browser") localBrowserRunning += 1;
+  const localPlatforms = new Set();
+  for (const key of queue.running) {
+    const mode=await taskGenerationMode(key);
+    if (isLocalWebMode(mode)) { localBrowserRunning += 1; localPlatforms.add(mode); }
+  }
   while (activeTeamWebJobs.size + localBrowserRunning < TEAM_WEB_MAX_CONCURRENCY) {
-    const claimed = await teamWebWorkerRequest("/claim", { method: "POST", body: JSON.stringify({ supportsBundle: true, supportsStorage: true }) });
+    const platforms = settings.platforms.filter(p => !isStudio(p) || (!localPlatforms.has(p) && ![...browserTaskMessages.values()].some(m => m.browserProvider === p)));
+    if (!platforms.length) break;
+    const claimed = await teamWebWorkerRequest("/claim", { method: "POST", body: JSON.stringify({ supportsBundle: true, supportsStorage: true, webProviders: platforms }) });
     if (!claimed.job || activeTeamWebJobs.has(claimed.job.id)) break;
     const expected = { job: claimed.job, startedAt: Date.now(), phase: "claimed" };
     activeTeamWebJobs.set(expected.job.id, expected);
     await saveActiveTeamWebJobs();
+    if (!platforms.includes(claimed.job.webProvider ?? "chatgpt")) {
+      await failActiveTeamWebJob("platform_mismatch", "任务平台与本机接单设置不符", expected);
+      break;
+    }
     await startActiveTeamWebJob(expected).catch(async (error) => {
       await failActiveTeamWebJob("start_error", error instanceof Error ? error.message : String(error), expected);
     });
@@ -1090,6 +1156,7 @@ async function executeTeamTask(projectId, taskId, project, task) {
         // batch child task IDs.
         requestId: submissionRunId,
         ...request,
+        ...(task.generationMode === "team_web" ? {webProvider:asWebProvider(task.webProvider),prompt:task.prompt} : {}),
         imageModel: task.teamImageModel === "sunburst" ? "sunburst" : "flare",
         provider: task.generationMode === "team_web" ? "chatgpt_web" : "codex_cloud",
       }, jobId, async (createdJobId) => {
@@ -1143,6 +1210,71 @@ async function executeTeamTask(projectId, taskId, project, task) {
     });
   }
 }
+async function upgradeGeminiImage(projectId,taskId) {
+  await startupRecoveryReady;
+  const run=await taskRunRepository.latest(projectId,taskId);
+  const url=concreteBrowserConversationUrl(run?.conversationUrl,"gemini");
+  if (!url || run.provider!=="gemini" || run.status!=="completed") throw new Error("没有可读取的 Gemini 对话");
+  const project=await projectRepository.loadProject(projectId);
+  const original=project?.graph.nodes.filter(n=>n.kind==="result" && n.taskId===taskId).at(-1);
+  if (!original) throw new Error("没有可更新的 Gemini 结果");
+  const tab=await chrome.tabs.create({url, active:false});
+  try {
+    await waitForTabReady(tab.id);
+    const state=await chrome.tabs.sendMessage(tab.id,{type:"WAIT_GEMINI_ORIGINAL",projectId,taskId});
+    if (!state?.ready) throw new Error("Gemini 未提供可匹配的完整尺寸下载");
+    const payload=await readGeminiOriginal(tab.id,0,url);
+    const blob=decodeBase64(payload.base64,payload.mimeType);
+    const currentBitmap=await createImageBitmap(await projectRepository.loadAsset(original.assetId));
+    const next=await createImageBitmap(blob);
+    const valid=next.width>=currentBitmap.width && next.height>=currentBitmap.height;
+    currentBitmap.close();next.close();
+    if (!valid) throw new Error("下载尺寸小于现有图片");
+    await projectWrites.run(projectId,()=>projectRepository.mutateGenerationState(projectId,async current=>{
+      const live=await taskRunRepository.latest(projectId,taskId);
+      const result=current.graph.nodes.find(n=>n.id===original.id);
+      if (live?.id!==run.id || result?.assetId!==original.assetId) throw new Error("任务或结果已变更，停止更新");
+      result.assetId=await projectRepository.saveAsset(blob);
+      const task=current.graph.nodes.find(n=>n.id===taskId);
+      if(task) task.statusDetail=undefined;
+      await taskRunRepository.advance(live.id,"completed",{detail:null});
+      return current;
+    }));
+    await broadcast({type:"TASK_STATUS",projectId,taskId,persisted:true});
+    return {width:payload.width,height:payload.height,bytes:blob.size,mimeType:blob.type};
+  } finally {
+    await chrome.tabs.remove(tab.id).catch(()=>{});
+  }
+}
+async function recoverMidjourneyImages(projectId,taskId) {
+  await startupRecoveryReady;
+  const key=createTaskScopeKey(projectId,taskId);
+  const runs=await taskRunRepository.list(projectId,taskId);
+  const run=runs.at(-1);
+  const url=recoverableMidjourneyUrl(runs);
+  if (!url) throw new Error("没有可恢复的 Midjourney 记录");
+  const matchesCard=project=>project?.graph.nodes.some(n=>n.id===taskId&&n.generationMode==="midjourney"&&n.conversationUrl===url);
+  if (!matchesCard(await projectRepository.loadProject(projectId))) throw new Error("任务已变更，停止恢复");
+  const recordId=new URL(url).pathname.split("/")[2];
+  // Recovery has no active composer. Load only this job, never a generation form.
+  const tab=await chrome.tabs.create({url, active:false});
+  let images;
+  try {
+    await waitForTabReady(tab.id);
+    images=await midjourneyImages(recordId,tab.id);
+  } finally {
+    await chrome.tabs.remove(tab.id).catch(()=>{});
+  }
+  await updateScheduler(async()=>{
+    const current=await taskRunRepository.latest(projectId,taskId);
+    const project=await projectRepository.loadProject(projectId);
+    if (!matchesCard(project) || current?.id!==run.id || current.status!==run.status ||
+        queue.running.includes(key) || queue.waiting.includes(key))
+      throw new Error("任务已变更，停止恢复");
+    await startTaskRun(projectId,taskId);
+    await persistAndBroadcast({type:"TASK_RESULT",projectId,taskId,conversationUrl:url,images,responseText:""});
+  });
+}
 async function executeTask(projectId, taskId) {
   const key = createTaskScopeKey(projectId, taskId);
   try {
@@ -1167,19 +1299,23 @@ async function executeTask(projectId, taskId) {
       await persistAndBroadcast({ type: "TASK_STATUS", projectId, taskId, status: "queued", detail: void 0, clearApiJobId: true });
     }
     const provider = localWebProvider(runtimeTask.generationMode);
-    const mapped = await tabRegistry.ensure(key, runtimeTask.conversationUrl, provider);
+    const mapped = isStudio(provider) ? await tabRegistry.fresh(key, provider) : await tabRegistry.ensure(key, runtimeTask.conversationUrl, provider);
     await rememberActiveTab(key, mapped.tabId);
     await persistAndBroadcast({ type: "TASK_STATUS", projectId, taskId, status: "sending" });
     await waitForTabReady(mapped.tabId);
-    await tabRegistry.assertExpected(mapped.tabId, runtimeTask.conversationUrl, provider);
+    await tabRegistry.assertExpected(mapped.tabId, isStudio(provider) ? undefined : runtimeTask.conversationUrl, provider);
     const request = await prepareTaskRequest(project, taskId, runtimeTask);
+    if (isStudio(provider) && (!queue.running.includes(key) || !tabRegistry.ownsTab(key,mapped.tabId))) return;
     const message = {
       type: provider === "gemini" ? "EXECUTE_IN_GEMINI" : "EXECUTE_IN_CHATGPT",
       browserProvider: provider,
       projectId,
       taskId,
-      expectedConversationUrl: runtimeTask.conversationUrl,
-      prompt: request.prompt,
+      expectedConversationUrl: isStudio(provider) ? undefined : runtimeTask.conversationUrl,
+      tabId: mapped.tabId,
+      studioRun: latestRun?.id,
+      ratio: request.ratio,
+      prompt: isStudio(provider) ? task.prompt : request.prompt,
       images: request.images,
       expectsImages: true,
       startedAt: Date.now(),
@@ -1188,7 +1324,8 @@ async function executeTask(projectId, taskId) {
     browserTaskMessages.set(key, recoveryMessage(message));
     await saveBrowserTaskMessages();
     scheduleBrowserResultRecoveryAlarm();
-    if (provider === "gemini") await sendWithCurrentGeminiAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message);
+    if (isStudio(provider)) await connectStudio(mapped.tabId, message);
+    else if (provider === "gemini") await sendWithCurrentGeminiAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message);
     else await sendWithCurrentChatGptAdapter(chrome.tabs, chrome.scripting, mapped.tabId, message, {
       refreshTab: message.phase === "preparing_tab" && tabRegistry.canReloadTab(key, mapped.tabId)
         ? () => reloadTabAndWait(mapped.tabId)
@@ -1203,6 +1340,8 @@ async function executeTask(projectId, taskId) {
     const handled = await updateScheduler(async () => {
       if (!queue.running.includes(key)) return false;
       queue = fail(queue, key, reason);
+      browserTaskMessages.delete(key);
+      await saveBrowserTaskMessages();
       pendingScopes.delete(key);
       await removeActiveScope(key);
       return true;
@@ -1224,7 +1363,7 @@ async function startWaitingTasks() {
     Array.isArray(state.activeTaskScopes) ? state.activeTaskScopes : []
   );
   for (const key of running) {
-    if (active.has(key)) continue;
+    if (active.has(key) || browserTaskMessages.has(key)) continue;
     const scope = pendingScopes.get(key);
     if (!scope) continue;
     if (isLocalWebMode(await taskGenerationMode(key))) {
@@ -1247,9 +1386,12 @@ async function taskGenerationMode(key) {
 async function advanceQueueByMode() {
   let slots = Math.max(0, MAX_CONCURRENCY - queue.running.length);
   if (!slots || !queue.waiting.length) return;
+  const busyStudios = new Set([...activeTeamWebJobs.values()].map(a => a.job.webProvider));
   let browserRunning = activeTeamWebJobs.size;
   for (const key of queue.running) {
-    if (isLocalWebMode(await taskGenerationMode(key))) browserRunning += 1;
+    const runningMode = await taskGenerationMode(key);
+    if (isStudio(runningMode)) busyStudios.add(runningMode);
+    if (isLocalWebMode(runningMode)) browserRunning += 1;
   }
   const promoted = [];
   const waiting = [];
@@ -1263,6 +1405,8 @@ async function advanceQueueByMode() {
       waiting.push(key);
       continue;
     }
+    if (isStudio(mode) && busyStudios.has(mode)) { waiting.push(key); continue; }
+    if (isStudio(mode)) busyStudios.add(mode);
     promoted.push(key);
     slots -= 1;
     if (isLocalWebMode(mode)) browserRunning += 1;
@@ -1317,7 +1461,7 @@ async function deleteProjectFast(projectId) {
 }
 
 async function reconcileSchedulerSnapshot() {
-  await schedulerReady;
+  await Promise.all([schedulerReady,teamWebWorkerReady]);
   const liveScopes = new Map();
   const interruptedBrowserTasks = [];
   for (const project of await projectRepository.listProjects()) {
@@ -1326,7 +1470,9 @@ async function reconcileSchedulerSnapshot() {
       if (task.kind !== "task" || task.upscale) continue;
       const runtime = resolveTaskRuntime(task, latestRuns.get(task.id));
       if (!runtime.active) continue;
-      if (isLocalWebMode(task.generationMode) && runtime.status !== "queued" && !concreteBrowserConversationUrl(runtime.conversationUrl, localWebProvider(task.generationMode))) {
+      if (isLocalWebMode(task.generationMode) && runtime.status !== "queued" &&
+          (isStudio(task.generationMode) ? !browserTaskMessages.get(createTaskScopeKey(project.id,task.id))?.tabId :
+            !concreteBrowserConversationUrl(runtime.conversationUrl, localWebProvider(task.generationMode)))) {
         interruptedBrowserTasks.push({ projectId: project.id, taskId: task.id });
         continue;
       }
@@ -1352,7 +1498,7 @@ async function reconcileSchedulerSnapshot() {
       type: "TASK_ERROR",
       ...task,
       reason: "browser_interrupted",
-      detail: "ChatGPT任务在建立可恢复对话前被中断，请重新运行"
+      detail: "网页任务中断，请先检查平台生成记录，未自动重复提交"
     });
   }
 }
@@ -1473,6 +1619,13 @@ async function reconcileCompletedApiTasks() {
   }
   if (activeApiJobs === 0) await chrome.alarms.clear(API_RECOVERY_ALARM);
 }
+function studioProgress(message) {
+  if (message.browserProvider === "gemini" && Number.isInteger(message.previousResponseCount)) {
+    return {previousResponseCount:message.previousResponseCount,previousImages:message.previousImages};
+  }
+  if (!isStudio(message.browserProvider)) return {};
+  return { baseline:message.baseline, recordId:message.recordId, expectedCount:message.expectedCount };
+}
 async function handlePageTaskMessage(message, senderTab) {
   if (message.projectId === TEAM_WEB_PROJECT_ID) return handleTeamWebPageTaskMessage(message, senderTab);
   await schedulerReady;
@@ -1481,6 +1634,8 @@ async function handlePageTaskMessage(message, senderTab) {
   const task = project?.graph.nodes.find((node) => node.id === message.taskId && node.kind === "task");
   const provider = localWebProvider(task?.generationMode);
   const ownsTab = tabRegistry.ownsTab(key, senderTab?.id);
+  if (isStudio(provider) && (!ownsTab || !message.studioRun || message.studioRun !== browserTaskMessages.get(key)?.studioRun)) return false;
+  if (message.studioRun && message.browserProvider !== provider) return false;
   if (!ownsTab) {
     // After an extension reload, the in-memory tab mapping can be gone while
     // the persisted run still points at the same ChatGPT conversation. Accept
@@ -1505,6 +1660,7 @@ async function handlePageTaskMessage(message, senderTab) {
       if (!run || isTerminalRunStatus(run.status)) return false;
     }
     const recoveryMessageState = browserTaskMessages.get(key);
+    if (isStudio(provider) && message.studioRun !== recoveryMessageState?.studioRun) return false;
     if (message.type === "TASK_ERROR" && recoveryMessageState?.phase === "submitted" && !message.recovery) {
       return true;
     }
@@ -1517,6 +1673,8 @@ async function handlePageTaskMessage(message, senderTab) {
         const phase = message.status === "generating" ? "submitted" : message.status;
         browserTaskMessages.set(key, {
           ...pendingMessage,
+          ...(provider==="gemini" && conversationUrl ? {expectedConversationUrl:conversationUrl} : {}),
+          ...studioProgress(message),
           phase,
           submittedAt: phase === "submitted" ? pendingMessage.submittedAt ?? Date.now() : pendingMessage.submittedAt
         });
@@ -1532,6 +1690,7 @@ async function handlePageTaskMessage(message, senderTab) {
       return true;
     }
     if (message.type === "TASK_RESULT" || message.type === "TASK_ERROR") {
+      if (isStudio(provider) && message.type==="TASK_ERROR" && recoveryMessageState?.phase!=="submitted") await tabRegistry.hibernate(key);
       pendingScopes.delete(key);
       browserTaskMessages.delete(key);
       resumedBrowserUrls.delete(key);
@@ -1592,6 +1751,48 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   })().catch(() => {});
 });
 chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
+  if (raw?.type === "GEMINI_ORIGINAL") {
+    const key=createTaskScopeKey(raw.projectId,raw.taskId);
+    const active=browserTaskMessages.get(key);
+    const url=concreteBrowserConversationUrl(sender.tab?.url,"gemini");
+    if (active?.browserProvider!=="gemini" || !tabRegistry.ownsTab(key,sender.tab?.id) || !url ||
+        !Number.isInteger(raw.index) || raw.index<0 || raw.index>9) return false;
+    void readGeminiOriginal(sender.tab.id,raw.index,url).then(sendResponse,error=>sendResponse({error:String(error)}));
+    return true;
+  }
+  if (raw?.type === "UPGRADE_GEMINI" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
+    void upgradeGeminiImage(raw.projectId,raw.taskId).then(
+      result=>sendResponse({accepted:true,...result}),error=>sendResponse({accepted:false,error:String(error)}));
+    return true;
+  }
+  if (raw?.type === "RECOVER_MJ_IMAGES" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
+    void recoverMidjourneyImages(raw.projectId,raw.taskId).then(
+      () => sendResponse({accepted:true}), error=>sendResponse({accepted:false,error:String(error)}));
+    return true;
+  }
+  if (raw?.type === "WEB_IMG_STATUS" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
+    void Promise.all([teamWebWorkerSettings(),teamGatewaySettings().catch(()=>null),schedulerReady]).then(([settings,team])=>sendResponse({
+      version: 22, canvasActive:sender.tab?.active, memberConfigured:Boolean(team), paired:Boolean(settings.deviceToken&&settings.workerId),
+      enabled:settings.enabled, platforms:settings.platforms, webJobs:activeTeamWebJobs.size,
+      activeTabs:browserTaskMessages.size, running:queue.running.length, waiting:queue.waiting.length
+    }));
+    return true;
+  }
+  if (raw?.type === "STUDIO_READY") {
+    const key=createTaskScopeKey(raw.projectId,raw.taskId);
+    const active=browserTaskMessages.get(key);
+    if (!active || !isStudio(active.browserProvider) || !tabRegistry.ownsTab(key,sender.tab?.id) ||
+        !active.recordId || active.studioRun!==raw.studioRun || raw.recordId!==active.recordId) return false;
+    // Download directly into the worker and reuse the normal result transaction.
+    const deliver=async()=>{
+      const images=active.browserProvider==="midjourney" ? await midjourneyImages(active.recordId,sender.tab.id)
+        : await Promise.all(raw.sources.map(src=>studioImage("jimeng",src,active.recordId)));
+      if (!images.length) throw new Error("生成记录中没有成图");
+      return handlePageTaskMessage({...raw,type:"TASK_RESULT",images,browserProvider:active.browserProvider},sender.tab);
+    };
+    void deliver().then(accepted=>sendResponse({accepted}),error=>sendResponse({accepted:false,error:String(error)}));
+    return true;
+  }
   if (raw?.type === "TEAM_WEB_WORKER_SETTINGS_CHANGED") {
     sendResponse({ accepted: true });
     void teamWebWorkerTick();

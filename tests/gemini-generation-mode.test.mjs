@@ -18,7 +18,7 @@ test("Gemini web mode is packaged and dispatched through its own local adapter",
   assert.match(background, /sendWithCurrentGeminiAdapter/);
   assert.match(background, /type: provider === "gemini" \? "EXECUTE_IN_GEMINI" : "EXECUTE_IN_CHATGPT"/);
   assert.match(background, /type: provider === "gemini" \? "RESUME_GEMINI_RESULT" : "RESUME_CHATGPT_RESULT"/);
-  assert.match(content, /GEMINI_ADAPTER_VERSION = 6/);
+  assert.match(content, /GEMINI_ADAPTER_VERSION = 9/);
   assert.match(content, /input\[type="file"\]/);
   assert.match(content, /generatedImages\(latest\)/);
   assert.match(content, /naturalWidth >= 256/);
@@ -49,7 +49,8 @@ test("Gemini reference uploads wait for current-composer previews and preserve t
   assert.match(content, /new DragEvent\(type/);
   assert.match(content, /attachmentPreviewCount\(root\) >= expectedPreviewCount/);
   const resolver = content.slice(content.indexOf("async function findUploadInput("), content.indexOf("async function uploadImages("));
-  assert.doesNotMatch(resolver, /\.click\(/);
+  assert.match(resolver, /button\[aria-haspopup="menu"\]/);
+  assert.doesNotMatch(resolver, /aria-haspopup="dialog"|role="menuitem"/);
   assert.match(content, /await setPrompt\(promptEditor, prompt\)/);
   assert.match(content, /promptMatches\(target, prompt\) && button/);
 });
@@ -145,12 +146,14 @@ test("Gemini code upload pastes files when the page has no mounted file input", 
   };
   const target = {
     closest: () => composer,
+    focus() {},
     dispatchEvent(event) {
       events.push(event.type);
       if (event.type === "paste") previewCount += event.clipboardData.files.length;
     }
   };
   const document = { querySelectorAll: () => [] };
+  let now = 0;
   const context = vm.createContext({
     atob,
     document,
@@ -163,7 +166,8 @@ test("Gemini code upload pastes files when the page has no mounted file input", 
     DragEvent: FakeEvent,
     GeminiAdapterError: class extends Error {},
     pageMessage: async () => {},
-    sleep: async () => {}
+    Date: { now: () => now },
+    sleep: async ms => { now += ms; }
   });
   vm.runInContext(`${section}\nthis.runUpload = uploadImages;`, context);
   await context.runUpload({ projectId: "p", taskId: "t" }, [
@@ -173,10 +177,122 @@ test("Gemini code upload pastes files when the page has no mounted file input", 
   assert.equal(previewCount, 1);
 });
 
+async function uploadHarness({ lazy = false, native = "ready", paste = true, drop = true } = {}) {
+  const source = await readFile(new URL("public/geminiContentScript.js", root), "utf8");
+  const section = source.slice(source.indexOf("const decodeBase64"), source.indexOf("const normalizePromptText"));
+  let now = 0, previews = 0, expanded = false, mounted = !lazy, busy = false;
+  const events = [];
+  class FakeInput {
+    isConnected = true;
+    disabled = false;
+    accept = "image/*";
+    files = [];
+    hasAttribute() { return false; }
+    getAttribute(name) { return name === "accept" ? this.accept : null; }
+    dispatchEvent(event) {
+      if (event.type !== "change") return;
+      events.push("file");
+      if (native === "ready") previews += this.files.length;
+      if (native === "busy") busy = true;
+    }
+  }
+  class Transfer {
+    files = [];
+    items = { add: file => this.files.push(file) };
+  }
+  class Event {
+    constructor(type, init = {}) { this.type = type; Object.assign(this, init); }
+  }
+  const input = new FakeInput();
+  const documentOnlyInput = new FakeInput();
+  documentOnlyInput.accept = ".txt,.pdf";
+  documentOnlyInput.dispatchEvent = () => { throw new Error("must not upload an image to the document-only input"); };
+  const menu = {
+    isConnected: true, disabled: false, textContent: "",
+    getClientRects: () => [{}],
+    getAttribute: name => name === "aria-label" ? "上传和工具" : name === "aria-expanded" ? String(expanded) : "false",
+    click() { expanded = !expanded; mounted = true; events.push(expanded ? "menu-open" : "menu-close"); }
+  };
+  const spinner = { isConnected: true, getClientRects: () => [{}], getAttribute: () => "false" };
+  const composer = {
+    querySelectorAll(selector) {
+      if (selector === "uploader-file-preview") return Array.from({ length: previews }, () => ({}));
+      if (selector.includes("progressbar")) return busy ? [spinner] : [];
+      return [];
+    }
+  };
+  const target = {
+    closest: () => composer,
+    focus() { events.push("focus"); },
+    dispatchEvent(event) {
+      events.push(event.type);
+      if (event.type === "paste" && paste) previews += event.clipboardData.files.length;
+      if (event.type === "drop" && drop) previews += event.dataTransfer.files.length;
+    }
+  };
+  const document = {
+    querySelectorAll(selector) {
+      if (selector === 'input[type="file"]') return mounted ? [documentOnlyInput, input] : [];
+      if (selector === 'button[aria-haspopup="menu"]') return [menu];
+      return [];
+    }
+  };
+  const context = vm.createContext({
+    atob, document, editor: () => target, HTMLInputElement: FakeInput, DataTransfer: Transfer,
+    File: class { constructor(_parts, name) { this.name = name; } },
+    Event, ClipboardEvent: Event, DragEvent: Event, Date: { now: () => now },
+    GeminiAdapterError: class extends Error { constructor(reason, message) { super(message); this.reason = reason; } },
+    pageMessage: async () => {},
+    sleep: async ms => {
+      now += ms;
+      if (busy && now >= 2_000) { busy = false; previews += 1; }
+    }
+  });
+  vm.runInContext(`${section}\nthis.runUpload = uploadImages;`, context);
+  return {
+    events,
+    run: () => context.runUpload({ projectId: "p", taskId: "t" }, [{ base64: "YQ==", name: "product.png", mimeType: "image/png" }])
+  };
+}
+
+test("Gemini mounts lazy upload inputs through the tools menu without opening a file chooser", async () => {
+  const harness = await uploadHarness({ lazy: true });
+  await harness.run();
+  assert.deepEqual(harness.events, ["menu-open", "menu-close", "file"]);
+});
+
+test("Gemini retries an ignored file-input upload through focused paste", async () => {
+  const harness = await uploadHarness({ native: "ignored" });
+  await harness.run();
+  assert.deepEqual(harness.events, ["file", "focus", "paste"]);
+});
+
+test("Gemini waits for an upload already in progress without sending duplicate references", async () => {
+  const harness = await uploadHarness({ native: "busy" });
+  await harness.run();
+  assert.deepEqual(harness.events, ["file"]);
+});
+
+test("Gemini reports an upload that never started after exhausting code upload methods", async () => {
+  const harness = await uploadHarness({ native: "ignored", paste: false, drop: false });
+  await assert.rejects(harness.run, error => error.reason === "upload_failed" && error.message.includes("上传未启动"));
+  assert.deepEqual(harness.events, ["file", "focus", "paste", "dragenter", "dragover", "drop"]);
+});
+
 test("Gemini uses the same guarded local-web concurrency and persistent run mode", async () => {
   const background = await readBackgroundSource();
   assert.match(background, /const isLocalWebMode = \(mode\) => mode === "browser" \|\| mode === "gemini"/);
   assert.match(background, /normalizedGenerationMode = \(mode\)[\s\S]*mode === "gemini" \? "gemini" : "browser"/);
   assert.match(background, /if \(isLocalWebMode\(mode\) && browserRunning >= MAX_BROWSER_CONCURRENCY\)/);
   assert.match(background, /concreteBrowserConversationUrl\(runtime\.conversationUrl, provider\)/);
+});
+
+test("Gemini prefers a full-size Google image and retains the visible fallback",async()=>{
+  const source=await readFile(new URL("src/adapters/gemini-content-script.js",root),"utf8");
+  const fn=vm.runInNewContext("("+source.slice(source.indexOf("function geminiSources"),source.indexOf("async function bestGeminiImage"))+")",{URL});
+  const preview="https://lh3.googleusercontent.com/gg/example=s512-rj?x=1";
+  assert.deepEqual([...fn({src:preview})],["https://lh3.googleusercontent.com/gg/example=s0?x=1",preview]);
+  assert.deepEqual([...fn({src:"https://other.test/img=s512"})],["https://other.test/img=s512"]);
+  assert.match(source,/blocks\.length > previousResponseCount \? generatedImages/);
+  assert.match(source,/input\.previousImages\?\.includes/);
 });

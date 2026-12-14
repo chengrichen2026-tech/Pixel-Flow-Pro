@@ -1,4 +1,4 @@
-export const GEMINI_ADAPTER_VERSION = 6;
+export const GEMINI_ADAPTER_VERSION = 9;
 
 type TaskMessage = { projectId: string; taskId: string; [key: string]: unknown };
 

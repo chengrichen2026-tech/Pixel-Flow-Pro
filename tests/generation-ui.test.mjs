@@ -6,13 +6,13 @@ import {
   generationModelLabel,
   generationProvider,
   gptWebLocation,
-  gptWebLocationsForTask,
+  webProviders, webProviderFor,
   isActiveTaskRun,
   normalizeTaskGenerationMode,
   taskStatusLabel
 } from "../src/domain/generation-ui.ts";
 
-test("three visible providers preserve the five persisted generation modes", () => {
+test("three visible providers preserve persisted generation modes", () => {
   assert.equal(generationProvider("browser"), "gpt_web");
   assert.equal(generationProvider("team_web"), "gpt_web");
   assert.equal(generationProvider("gemini"), "gpt_web");
@@ -20,10 +20,10 @@ test("three visible providers preserve the five persisted generation modes", () 
   assert.equal(generationProvider("api"), "api");
   assert.equal(gptWebLocation("browser"), "local");
   assert.equal(gptWebLocation("team_web"), "team");
-  assert.equal(gptWebLocation("gemini"), "gemini");
+  assert.equal(gptWebLocation("gemini"), "local");
   assert.equal(generationModeForProvider("gpt_web", "local"), "browser");
   assert.equal(generationModeForProvider("gpt_web", "team"), "team_web");
-  assert.equal(generationModeForProvider("gpt_web", "gemini"), "gemini");
+  assert.equal(generationModeForProvider("gpt_web", "local", "gemini"), "gemini");
   assert.equal(generationModeForProvider("team_cloud"), "team");
   assert.equal(generationModeForProvider("api"), "api");
   assert.equal(generationModelLabel("api", "flare"), "gpt-image-2");
@@ -33,8 +33,17 @@ test("three visible providers preserve the five persisted generation modes", () 
 });
 
 test("upscale Web-img modes exclude Gemini without changing generation tasks", () => {
-  assert.deepEqual(gptWebLocationsForTask(true), ["local", "team"]);
-  assert.deepEqual(gptWebLocationsForTask(false), ["local", "team", "gemini"]);
+  assert.deepEqual(webProviders, ["chatgpt","gemini","jimeng","midjourney"]);
+  for (const platform of webProviders) {
+    const local = generationModeForProvider("gpt_web", "local", platform);
+    assert.equal(webProviderFor(local),platform);
+    assert.equal(normalizeTaskGenerationMode(local,true),"browser");
+    const team = generationModeForProvider("gpt_web", "team", platform);
+    assert.equal(team,"team_web");
+    assert.equal(webProviderFor(team,platform),platform);
+  }
+  assert.equal(webProviderFor("team_web"),"chatgpt");
+  assert.throws(()=>webProviderFor("team_web","unknown"));
   assert.equal(normalizeTaskGenerationMode("gemini", true), "browser");
   assert.equal(normalizeTaskGenerationMode("gemini", false), "gemini");
 });

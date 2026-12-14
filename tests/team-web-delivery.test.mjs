@@ -131,8 +131,10 @@ test('one worker keeps five independent Team Web jobs and claims only free brows
   assert.match(source, /startActiveTeamWebJob\(expected\)/);
 });
 
-test('an active remote job without a concrete conversation resumes instead of only extending its lease', () => {
-  assert.match(source, /if \(!concreteChatGptConversationUrl\(expected\.conversationUrl\)\) \{[\s\S]*await startActiveTeamWebJob\(expected\)/);
+test('active remote job heartbeat never triggers a second submission', () => {
+  const tick=source.slice(source.indexOf('async function teamWebWorkerTickOnce'),source.indexOf('async function finalizeTeamGatewayJob'));
+  assert.equal(tick.match(/await startActiveTeamWebJob\(expected\)/g).length,1);
+  assert.ok(tick.indexOf('await startActiveTeamWebJob(expected)')>tick.indexOf('activeTeamWebJobs.set(expected.job.id, expected)'));
   assert.match(source, /failActiveTeamWebJob\("start_error"/);
 });
 test('duplicate non-retryable delivery failure reports failure once and stale result does not affect next job', async () => {
