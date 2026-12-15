@@ -3,6 +3,17 @@ import { concreteBrowserConversationUrl, expectedBrowserConversationMatches, saf
 type TabEntry = { tabId?: number; conversationUrl: string; provider: BrowserProvider; reloadSafe: boolean };
 type TabGrouping = { group?(tabId: number): Promise<void>; managedTabs?(): Promise<chrome.tabs.Tab[]> };
 
+// Use an inactive tab even for downloads. An unfocused popup still flashes on Windows.
+export async function createWebTaskTab(url:string,provider:BrowserProvider,tabs:typeof chrome.tabs) {
+  if ((provider==="midjourney" && url==="https://www.midjourney.com/imagine") ||
+      (provider==="jimeng" && url==="https://jimeng.jianying.com/ai-tool/home?type=image")) url+="#pixel-flow-create";
+  const tab=await tabs.create({url,active:false});
+  if(tab.id===undefined) throw Error("无法创建后台标签页");
+  if(provider!=="chatgpt" && tabs.update) await tabs.update(tab.id,{autoDiscardable:false}).catch(()=>{});
+  return {tab};
+}
+
+
 export class ConversationUnavailableError extends Error {
   constructor(provider: BrowserProvider = "chatgpt") {
     super(`保存的 ${provider === "gemini" ? "Gemini" : provider === "jimeng" ? "即梦" : provider === "midjourney" ? "Midjourney" : "ChatGPT"} 对话已失效，或标签页已切换到其他对话`);
@@ -62,7 +73,7 @@ export class TabRegistry {
         this.taskTabs.set(taskId, { conversationUrl: mapped.conversationUrl, provider, reloadSafe: false });
       }
     }
-    if (this.tabs.query && expectedUrl !== safeBrowserUrl(undefined, provider)) {
+    if (provider==="chatgpt" && this.tabs.query && expectedUrl !== safeBrowserUrl(undefined, provider)) {
       try {
         const claimedTabIds = new Set([...this.taskTabs.values()].flatMap(entry => entry.tabId === undefined ? [] : [entry.tabId]));
         const candidates = await this.tabs.query({ url: [new URL(expectedUrl).origin + "/*"] });
@@ -74,7 +85,7 @@ export class TabRegistry {
         }
       } catch { /* create a fresh tab below */ }
     }
-    const tab = await this.tabs.create({ url: expectedUrl, active: false });
+    const {tab}=await createWebTaskTab(expectedUrl,provider,this.tabs);
     if (tab.id === undefined) throw new Error("浏览器没有返回新标签页编号");
     this.taskTabs.set(taskId, { tabId: tab.id, conversationUrl: tab.url ?? expectedUrl, provider, reloadSafe: true });
     await this.groupTab(tab.id);

@@ -85,11 +85,13 @@ test("running a container batch keeps shared images outside the container visibl
 });
 
 test("every container child sends both its container image and outside shared inputs", async () => {
-  const store = await source("src/store.ts");
+  const [store, app] = await Promise.all([source("src/store.ts"), source("src/App.tsx")]);
   assert.match(store, /sharedChildEdges=sharedEdges\.map\(sharedEdge=>\(\{\.\.\.sharedEdge,id:id\("edge"\),target:childId\}\)\)/);
   assert.match(store, /inputEdgeOrder:\[\.\.\.sharedChildEdges\.map\(sharedEdge=>sharedEdge\.id\),edge\.id\]/);
   assert.match(store, /children\.flatMap\(child=>\[\.\.\.child\.sharedChildEdges,child\.edge\]\)/);
   assert.doesNotMatch(store, /inputEdgeOrder:\[\.\.\.sharedEdges\.map\(edge=>edge\.id\),edge\.id\]/);
+  assert.match(app, /standaloneFirst=\[\.\.\.resolved\.filter\(\(\{source\}\)=>source\?\.kind!==\x27image_container\x27\),\.\.\.resolved\.filter\(\(\{source\}\)=>source\?\.kind===\x27image_container\x27\)\]/);
+  assert.match(app, /standaloneFirst\.flatMap<TaskInputPreview>/);
 });
 
 test("standalone canvas images keep download controls while container items omit them", async () => {

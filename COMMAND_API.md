@@ -100,8 +100,18 @@ MCP 配置位于 `~/.codex/config.toml` 的 `[mcp_servers.pixel-flow]`。新建 
 
 ### Web-img 任务
 
+getState 返回 canvasMoveVersion 为 1 时，画布支持多选移动一次保存和一次撤销。node.move 继续用于单节点移动。
+
 使用 task.create。本地 generationMode 可选 browser、gemini、jimeng 或 midjourney。团队使用 generationMode 为 team_web，webProvider 可选 chatgpt、gemini、jimeng 或 midjourney。省略团队平台时默认 GPT。任务箱协议 v11 支持平台筛选，旧执行机仅领取 GPT。即梦按网页当前设置生成，不切换积分开关。网页任务请检查终态、结果节点及图片资产。
 
 webimg.status 返回扩展后台版本、当前画布是否为活动标签页（canvasActive）、接单配置状态和队列数。Midjourney 按任务连接的图片自动替换输入区旧附件。网页已完成但下载失败时，使用 task.recoverMidjourney 和 taskId 补取同一条记录的 4 张图。后续重试失败或取消且没有新记录时，仍可按原卡片对应的任务地址恢复。恢复不提交新生图。成功后回读 run.list 与 getImage。
 
 Gemini 最新单图回复可用 task.geminiOriginal 和 taskId 补取完整尺寸。仅用于已完成、保留有效对话地址的本地 Gemini 任务。成功时原结果节点改用新图片资产，生图次数不变。长下载可用 Bridge 的 timeoutMs 扩大等待时间。超时先回读现有资产。
+
+即梦首次生成已在平台完成、画布仍失败且没有结果时，可以使用 task.recoverJimeng 补取单图。传入 taskId、平台 workspace 数字字符串和 recordId。记录标识在重新打开页面后可能变化，可同时提供网页预览路径中已验证的 32 位 assetKey 进行精确匹配。仅对同一工作区、提示词匹配的图片执行下载。写后检查 run.list、结果节点和 getImage。
+
+已完成的即梦单图可用 task.checkJimengOriginal 核对后台下载。传入 taskId 和该任务的 workspace 数字字符串。它在后台打开原工作区，匹配提示词，下载官方文件，用 SHA-256 比对画布资产，返回 sameBytes 和尺寸。该命令不触发生成，不修改任务或画布。webimg.status 的 webProgress 可查看后台检查次数、刷新次数、工作区、预览数和下载状态。webTaskActivations 为当前后台进程观察到的任务标签激活次数，进程重启会重置。
+
+webimg.status 的 canvasActive 说明画布标签在本窗口内是否选中，canvasWindowSelected 说明画布窗口是否为最近获得焦点的 Chrome 窗口。webTaskActivations 为本次后台进程启动以来受管任务标签页被选中的次数，重启后清零。webProgress 返回运行中的网页任务阶段、发现记录与否、刷新次数和取图状态。
+
+本地即梦和 Midjourney 支持同平台并行。webProgress 中的 recordFound 表示已认领网页记录。Midjourney 的 mjStage、composerRestarts、originalChecks 分别表示准备或观察阶段、编辑器恢复次数和原图检查次数。完成后请同时核对 run.list、输出边及图片资产。

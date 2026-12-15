@@ -590,7 +590,7 @@ test("images can be dropped onto the canvas at the pointer position", async () =
 test("trackpad pan works over prompt text and left-drag creates a partial selection box", async () => {
   const app = await readFile(new URL("src/App.tsx", root), "utf8");
   assert.match(app, /selectionOnDrag selectionMode=\{SelectionMode\.Partial\} panOnDrag=\{\[1,2\]\} panOnScroll/);
-  assert.match(app, /className="task-prompt nodrag"/);
+  assert.match(app, /className="task-prompt nodrag nopan"/);
 });
 
 test("the canvas uses the default arrow cursor while idle", async () => {

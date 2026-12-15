@@ -9,7 +9,7 @@ test("rebuilt nodes rely on one measured size source", async () => {
   assert.doesNotMatch(app, /initialWidth:/);
   assert.doesNotMatch(app, /initialHeight:/);
   assert.doesNotMatch(app, / fitView fitViewOptions=/);
-  assert.match(app, /requestAnimationFrame\(\(\)=>requestAnimationFrame\(\(\)=>void instance\.fitView/);
+  assert.match(app, /<ProjectFit projectId=\{s\.project\.id\}\/>/);
   assert.doesNotMatch(app, /measured:previous\?\.measured/);
   assert.match(app, /useUpdateNodeInternals\(\)/);
 });
@@ -26,9 +26,9 @@ test("canvas actions share one per-project graph history", async () => {
   assert.match(store, /graph:structuredClone\(snapshot\.graph\)/);
   assert.match(store, /undoHistory:pushHistory\(state\.undoHistory,before\)/);
   assert.match(store, /for\(let index=history\.length-1;index>=0;index-=1\)if\(history\[index\]\.projectId===p\.id\)/);
-  assert.match(store, /undoHistory:history\.filter\(\(_,index\)=>index!==snapshotIndex\)/);
+  assert.match(store, /undoHistory:state\.undoHistory\.filter\(item=>item!==snapshot\)/);
   assert.match(store, /async addTask\(position,sourceNodeIds=\[\]\)\{const p=get\(\)\.project;if\(!p\)return;const before=historyEntry/);
-  assert.match(store, /async moveNode\(nodeId,position\).*const before=historyEntry/s);
+  assert.match(store, /async moveNodes\(positions\)[\s\S]*positions:saved\.previous/);
   assert.match(store, /async duplicateTask\(taskId\).*const before=historyEntry/s);
   assert.match(store, /selected:\[copy\.id\],undoHistory:pushHistory\(state\.undoHistory,before\)/);
 });
@@ -64,7 +64,7 @@ test("command copy and paste duplicates selected images, containers, and generat
   ]);
   assert.match(main, /<CanvasClipboardShortcuts\/><ReactFlowProvider><App \/><\/ReactFlowProvider>/);
   assert.match(app, /key==='c'&&s\.copySelected\(\)/);
-  assert.match(app, /onPointerDownCapture=\{\(\)=>s\.setSelected\(\[n\.id\]\)\}/);
+  assert.ok(app.includes("onPointerDownCapture={event=>{if(!(event.target instanceof Element&&event.target.closest('.task-prompt'))"));
   assert.doesNotMatch(app, /key==='v'\)\{event\.preventDefault/);
   assert.match(app, /if\(s\.hasCopied\(\)\)\{event\.preventDefault\(\);void s\.pasteCopied\(\)\}/);
   assert.match(app, /isEditableTarget\(event\.target\)/);

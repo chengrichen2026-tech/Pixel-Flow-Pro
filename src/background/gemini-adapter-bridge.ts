@@ -1,4 +1,17 @@
-export const GEMINI_ADAPTER_VERSION = 9;
+export const GEMINI_ADAPTER_VERSION = 13;
+
+// A live listener can be waiting forever for the background SPA to render.
+// Reload only the owned, submitted conversation and resume observation with its old baseline.
+export function geminiNeedsRefresh(message:Record<string,unknown>,tab:chrome.tabs.Tab,probe:Record<string,unknown>|undefined,now:number) {
+  if (message.phase!=="submitted" || message.browserProvider!=="gemini" || tab.active || tab.status!=="complete" ||
+      probe?.downloading || typeof message.submittedAt!=="number" || typeof message.previousResponseCount!=="number" ||
+      message.tabId!==tab.id || now-message.submittedAt<40000 || Number(message.feedRefreshCount||0)>=3 ||
+      now-Number(message.lastFeedRefresh||-Infinity)<70000) return false;
+  const url=tab.url?.split(/[?#]/)[0];
+  if(!url || !/^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+$/i.test(url)) return false;
+  return !message.expectedConversationUrl || message.expectedConversationUrl==="https://gemini.google.com/app" ||
+    message.expectedConversationUrl===url;
+}
 
 type TaskMessage = { projectId: string; taskId: string; [key: string]: unknown };
 

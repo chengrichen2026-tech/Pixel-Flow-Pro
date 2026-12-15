@@ -3,6 +3,67 @@ import type { WebProvider } from "../types";
 import type { TaskRunRecord } from "../storage/task-run-repository";
 import { concreteBrowserConversationUrl } from "./chatgpt-url.ts";
 
+const mjJobPattern=/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+type StudioState = Record<string,unknown>;
+
+// Only one composer may be filling in a shared account at a time. A pinned
+// generation occupies a browser slot but no longer needs the composer.
+export function studioHasOwnRecord(m?:StudioState) {
+  if (!m || m.phase!=="submitted" || !m.recordId) return false;
+  if (m.browserProvider==="midjourney") return pinnedMjJob(m);
+  return m.browserProvider==="jimeng" && typeof m.recoveryWorkspace==="string" &&
+    !!concreteBrowserConversationUrl(m.recoveryWorkspace,"jimeng");
+}
+
+export function studioClaimConflict(peers:Iterable<StudioState>, current:StudioState, event:StudioState, url?:string) {
+  if (!event.recordId || event.type==="TASK_ERROR") return false;
+  const mj=current.browserProvider==="midjourney";
+  if (mj && Array.isArray(current.excludedJobs) && current.excludedJobs.includes(event.recordId)) return true;
+  const workspace=url || current.recoveryWorkspace;
+  if (!mj && current.recoveryWorkspace && url && current.recoveryWorkspace!==url) return true;
+  for (const other of peers) {
+    if (current===other || current.browserProvider!==other.browserProvider) continue;
+    if (mj ? other.recordId===event.recordId : workspace && workspace===other.recoveryWorkspace) return true;
+  }
+  return false;
+}
+
+export function canRestartMjComposer(m:StudioState, tab:Pick<chrome.tabs.Tab,"id"|"url"|"active"|"status">, now:number, createdHere=false) {
+  return m.browserProvider==="midjourney" && m.mjAttempt===0 && m.mjStage==="waiting" &&
+    (m.phase==="preparing_tab" || m.phase==="sending") && !m.submittedAt && !m.recordId &&
+    typeof m.startedAt==="number" && now-m.startedAt>=15000 && now-m.startedAt<90000 &&
+    tab.id===m.tabId && tab.active===false && tab.status==="complete" &&
+    (tab.url==="https://www.midjourney.com/imagine#pixel-flow-create" ||
+      (createdHere && tab.url==="https://www.midjourney.com/imagine"));
+}
+
+export function pinnedMjJob(m:StudioState) {
+  return m.browserProvider==="midjourney" && m.mjStage==="observing" && m.phase==="submitted" &&
+    typeof m.recordId==="string" && mjJobPattern.test(m.recordId) && m.expectedCount===4 &&
+    Array.isArray(m.baseline) && !m.baseline.includes(m.recordId);
+}
+
+// Called inside the scheduler lock. An old document, duplicate listener or
+// restarted worker cannot acquire a second permit for the same run.
+export function acceptsMjEvent(current:StudioState, event:StudioState) {
+  if(current.mjAttempt===undefined) return true;
+  if(current.studioRun!==event.studioRun || current.mjAttempt!==event.mjAttempt) return false;
+  if(event.type==="TASK_RESULT") return pinnedMjJob(current) && event.recordId===current.recordId &&
+    event.conversationUrl==="https://www.midjourney.com/jobs/"+current.recordId &&
+    Array.isArray(event.images) && event.images.length===4;
+  if(event.type==="TASK_ERROR") return !current.recordId || event.mjReadbackTimeout===true;
+  if(event.type!=="TASK_STATUS") return false;
+  if(event.mjStage==="waiting" || event.mjStage==="editing") {
+    if(event.status==="uploading") return current.mjStage==="editing" && event.mjStage==="editing";
+    return current.mjStage==="waiting" && event.status==="sending" && !event.recordId;
+  }
+  if(event.mjStage==="dispatch") return current.mjStage==="editing" && !current.submittedAt &&
+    event.status==="sending" && event.expectedCount===4 && !event.recordId && Array.isArray(event.baseline);
+  return current.mjStage==="dispatch" && event.status==="generating" &&
+    pinnedMjJob({...event,phase:"submitted",baseline:current.baseline}) &&
+    event.conversationUrl==="https://www.midjourney.com/jobs/"+event.recordId;
+}
+
 // A retry that never acquired a job ID must not hide the last failed download.
 // Never cross a successful run or provider change to find an older job.
 export function recoverableMidjourneyUrl(runs: TaskRunRecord[]) {
@@ -16,13 +77,26 @@ export function recoverableMidjourneyUrl(runs: TaskRunRecord[]) {
   }
 }
 
-// A background Create feed may stop rendering new rows. Refresh it at most once
-// after submission, retaining the original baseline for observe-only recovery.
+// A hidden feed can stall both before the job appears and while rendering the final grid.
 export function shouldRefreshMidjourney(message: Record<string,unknown>, tab: Pick<chrome.tabs.Tab,"active"|"url"|"status">, now:number) {
   return message.browserProvider==="midjourney" && message.phase==="submitted" &&
-    !message.recordId && !message.feedRefreshed && Array.isArray(message.baseline) &&
-    typeof message.submittedAt==="number" && now-message.submittedAt>=20000 &&
+    Array.isArray(message.baseline) && typeof message.submittedAt==="number" &&
+    now-message.submittedAt>=(message.recordId?45000:20000) &&
+    (!message.feedRefreshed || (typeof message.lastFeedRefresh==="number" && now-message.lastFeedRefresh>=55000)) &&
+    Number(message.feedRefreshCount||0)<4 &&
     tab.status==="complete" && !tab.active && tab.url?.split(/[?#]/)[0]==="https://www.midjourney.com/imagine";
+}
+
+export function jimengRecoveryWorkspace(message: Record<string,unknown>,tab:Pick<chrome.tabs.Tab,"active"|"url"|"status">,now:number) {
+  if(message.browserProvider!=="jimeng" || message.phase!=="submitted" || tab.active ||
+      tab.status!=="complete" || !Array.isArray(message.baseline) ||
+      (!message.recordId && (message.baseline.length!==0 || message.initialWorkspace)) ||
+      !message.prompt || typeof message.submittedAt!=="number" ||
+      now-message.submittedAt<30000 || Number(message.feedRefreshCount||0)>=3 ||
+      now-Number(message.lastFeedRefresh||-Infinity)<55000 || message.collectingOriginals) return;
+  const url=concreteBrowserConversationUrl(tab.url,"jimeng");
+  if (!url || (message.recoveryWorkspace && url!==message.recoveryWorkspace)) return;
+  return url;
 }
 
 export async function connectStudio(tabId: number, message: Record<string, unknown>, resume = false) {
@@ -33,6 +107,7 @@ export async function connectStudio(tabId: number, message: Record<string, unkno
     state = await probe();
   }
   if (!state || state.provider !== message.browserProvider) throw new Error("无法连接目标生图页面");
+  if (message.mjAttempt!==undefined && state.protocol!==2) throw new Error("Midjourney 页面版本不匹配，未发送");
   if (state.active && resume) return;
   const result = await chrome.tabs.sendMessage(tabId, {...message, type: resume ? "RESUME_STUDIO" : "EXECUTE_STUDIO"});
   if (!result?.accepted) throw new Error("生图页面正在处理其他任务");
@@ -77,6 +152,27 @@ export async function readMjOriginal(job:string,index:number) {
       return {base64,mimeType:blob.type};
     } catch { /* Worker handles network errors and unfinished jobs. */ }
   }
+}
+
+// Check one slot before requesting the other three. A pending job may return
+// 403/404 until all originals have been published. Never submit a prompt here.
+export type MjSlotCache = Map<number,NonNullable<Awaited<ReturnType<typeof readMjOriginal>>>>;
+export async function probeMidjourneyOriginals(job:string,tabId:number,slots:MjSlotCache=new Map()) {
+  if (!mjJobPattern.test(job)) return;
+  async function slot(index:number) {
+    const saved=slots.get(index);
+    if(saved) return saved;
+    const [page]=await chrome.scripting.executeScript({
+      target:{tabId},func:readMjOriginal,args:[job,index]
+    }).catch(()=>[]);
+    if (!page?.result?.base64) return;
+    slots.set(index,page.result);
+    return page.result;
+  }
+  const first=await slot(0);
+  if (!first) return;
+  const rest=await Promise.all([1,2,3].map(slot));
+  if (rest.every(Boolean)) return [first,...rest];
 }
 
 export async function studioImage(provider: WebProvider, src: string, recordId: string) {

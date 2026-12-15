@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
 const targets = [
+  ["src/adapters/jimeng-render.js", "public/jimengRender.js"],
   ["src/adapters/studio-content-script.js", "public/studioContentScript.js"],
   ["src/adapters/chatgpt-content-script.js", "public/contentScript.js"],
   ["src/adapters/gemini-content-script.js", "public/geminiContentScript.js"]

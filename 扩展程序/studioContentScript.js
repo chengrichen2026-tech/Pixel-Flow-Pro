@@ -1,11 +1,14 @@
 // @ts-check
 (() => {
+  // Injection during document_idle can race the manifest listener.
+  if (globalThis.__pixelFlowStudioInstalled) return;
+  globalThis.__pixelFlowStudioInstalled=true;
   const provider = location.hostname === "jimeng.jianying.com" ? "jimeng" : "midjourney";
   const jm = provider === "jimeng";
   const all = (selector, root = document) => Array.from(root.querySelectorAll(selector));
   const visible = e => e && e.getClientRects().length && getComputedStyle(e).visibility !== "hidden";
   const find = (selector, root = document) => all(selector, root).find(visible);
-  const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  const sleep = ms => globalThis.__pixelFlowDelay?.(ms) ?? new Promise(resolve => setTimeout(resolve, ms));
   const normalize = text => String(text ?? "").replace(/[\s\u200b]+/g,"").toLowerCase();
   const rootSelector = '[data-testid="dreamina.generator"][data-generator-type="image"]';
   const jobLinks = () => all('a[href^="/jobs/"]');
@@ -25,7 +28,7 @@
 
   // DOM changes wake hidden tabs before their throttled timer ticks.
   function pageChange(ms) {
-    if (!document.hidden || !document.body) return sleep(ms);
+    if (globalThis.__pixelFlowDelay || !document.hidden || !document.body) return sleep(ms);
     return new Promise(resolve=>{
       const done=()=>{observer.disconnect();clearTimeout(timer);resolve(undefined);};
       const observer=new MutationObserver(done);
@@ -139,8 +142,19 @@
 
   async function prepareMidjourney(input,status) {
     await status("sending","等待 Midjourney 创作页加载");
-    await waitFor(()=>find('button[aria-label^="Attachments"]')&&(jobLinks().length||/You've reached the end|Start creating|No images yet/i.test(document.body.innerText)),"请登录 Midjourney，打开 Create 页面",30000);
-    const editor=await waitFor(()=>find('textarea#desktop_input_bar,textarea[aria-label=Prompt]'),"未找到 Midjourney 输入栏");
+    // The history column may never paint in a background tab. Wait for the
+    // composer itself. Preserve the loaded jobs as a baseline before sending.
+    const editor=await waitFor(()=>{
+      const bar=find('textarea#desktop_input_bar,textarea[aria-label=Prompt]');
+      const attach=mjAttachments();
+      return bar && !bar.disabled && !bar.readOnly && attach && !attach.disabled && bar;
+    },"Midjourney 编辑器未就绪，请检查登录或创作页，未发送",40000);
+    // The worker can replace a stalled, untouched composer. Claim it before
+    // changing a draft or attachment so a late page can never click Send.
+    if (input.mjAttempt!==undefined) {
+      input.mjStage="editing";
+      await status("sending","Midjourney 编辑器已就绪，核对输入");
+    }
     const text=mjPrompt(input.prompt,input.ratio);
     const checkDraft=()=>{
       if (editor.value.trim() && editor.value!==text) throw Error("Midjourney 有其他文字草稿，已保留，未提交");
@@ -156,7 +170,7 @@
     if (input.images.length || hasAttachments()) {
       if (mjAttachments()?.getAttribute("aria-expanded")!=="true") mjAttachments()?.click();
       const dialog=await waitFor(()=>find('[role=dialog][aria-label=Attachments]'),"未找到 Midjourney 附件面板");
-      const previews=()=>mjPreviews(dialog);
+      const previews=()=>mjPreviews(find('[role=dialog][aria-label=Attachments]')||dialog);
       checkDraft();
       if (previews().length) await clearMjReferences(dialog);
       if (input.images.length) {
@@ -166,7 +180,12 @@
         if (!file) throw Error("未找到 Midjourney 上传入口");
         file.files=filesFor(input.images).files;
         file.dispatchEvent(new Event("change",{bubbles:true}));
-        await waitFor(()=>previews().length===input.images.length&&previews().every(i=>i.complete&&i.naturalWidth&&i.src.startsWith("https://")),"Midjourney 参考图上传不完整，未发送",45000);
+        await waitFor(()=>{
+          const attached=previews();
+          for(const image of attached) if(image.loading==="lazy") image.loading="eager";
+          return attached.length===input.images.length && hasAttachments() &&
+            attached.every(i=>i.complete&&i.naturalWidth&&i.src.startsWith("https://"));
+        },"Midjourney 参考图上传不完整，未发送",45000);
       }
       input.refs=previews().map(refKey);
       mjAttachments()?.click();
@@ -192,20 +211,69 @@
     return needle.length>0 && normalize(text).includes(needle);
   }
 
+  const jmImages=row=>all('[data-generated-record-body] [class*="image-record-item"] img',row);
+  const jmKey=img=>(img.currentSrc||img.src||"").split("?")[0].split("~")[0].split("/").at(-1);
+  // The service worker checks the original against this preview. A small
+  // matching preview is enough to open the dialog, never to deliver a result.
+  function jimengSources(images) {
+    const sources=new Map();
+    for (const image of images) {
+      if (!image) continue;
+      if (image.loading==="lazy") image.loading="eager";
+      const src=image.currentSrc||image.src;
+      const key=jmKey(image);
+      if ((!image.complete || !image.naturalWidth || !image.naturalHeight) && !/^[0-9a-f]{32}$/i.test(key||"")) continue;
+      if (key && /^https:\/\/p\d+-dreamina-sign\.byteimg\.com\/tos-/.test(src)) sources.set(key,src);
+    }
+    return [...sources.values()];
+  }
+  // Virtualized rows can coexist during a transition. Never merge by prompt alone.
+  function uniqueJimengRows(rows) {
+    const byKey=new Map(), groups=new Map();
+    for (const row of rows) {
+      const id=rowId(row),old=byKey.get(id);
+      if (id && (!old || jmImages(row).length>jmImages(old).length)) byKey.set(id,row);
+    }
+    for(const row of byKey.values()){
+      const keys=jmImages(row).map(jmKey);
+      const key=keys.length && keys.every(k=>k && /^[a-f0-9]{32}$/i.test(k)) ? "img:"+keys.join(",") : "row:"+rowId(row);
+      if (!groups.has(key)) groups.set(key,row);
+    }
+    return [...groups.values()];
+  }
   function recordFor(input) {
     const known=new Set(input.baseline);
     if (jm) {
-      const rows=jmRows().filter(e=>!known.has(rowId(e)) &&
-        (input.recordId ? input.recordId===rowId(e) : matchesPrompt(e.textContent,input.prompt)));
+      let rows=uniqueJimengRows(jmRows().filter(e=>!known.has(rowId(e)) &&
+        (input.recordId ? input.recordId===rowId(e) : matchesPrompt(e.textContent,input.prompt))));
+      if(rows.length>1) {
+        const exact=rows.filter(row=>normalize(row.textContent).includes(normalize(input.prompt)));
+        if(exact.length===1) rows=exact;
+      }
+      if (!rows.length && input.recordId && input.recoveryWorkspace && !known.size &&
+          new URL(input.recoveryWorkspace).searchParams.get("workspace")===new URL(location.href).searchParams.get("workspace")) {
+        const allRows=uniqueJimengRows(jmRows());
+        if (allRows.length===1 && normalize(allRows[0].textContent).includes(normalize(input.prompt))) rows=allRows;
+      }
       if (rows.length>1) throw Error("即梦存在多条同名记录，请到网页核对，未自动认领");
       if (!rows.length) return;
       const row=rows[0];
       if (/生成失败|审核未通过|未通过审核|生成异常/.test(row.innerText)) throw Error("即梦生成失败，请检查平台记录");
-      const images=all('[data-generated-record-body] [class*="image-record-item"] img',row);
+      const images=jmImages(row);
       return {id:rowId(row),images,url:location.href};
     }
-    const links=jobLinks().filter(link=>!known.has(jobId(link)) &&
+    const links=jobLinks().filter(link=>!known.has(jobId(link)) && !input.excludedJobs?.includes(jobId(link)) &&
       (input.recordId ? jobId(link)===input.recordId : matchesPrompt(link.ariaLabel||link.querySelector("img")?.alt||"",input.prompt)));
+    // A late history paint may contain earlier jobs for the same short prompt.
+    // With no baseline, pin only a job first seen while it is still in progress.
+    if (!input.recordId && !known.size) {
+      const stale=new Set();
+      for (const link of links) {
+        const img=link.querySelector("img");
+        if ((img?.currentSrc||img?.src||"").startsWith("https://cdn.midjourney.com/"+jobId(link)+"/0_")) stale.add(jobId(link));
+      }
+      for (let i=links.length-1;i>=0;i--) if (stale.has(jobId(links[i]))) links.splice(i,1);
+    }
     if (!links.length) return;
     const id=jobId(links[0]);
     if (links.some(e=>jobId(e)!==id)) throw Error("Midjourney 存在多条相同提示词任务，未自动认领");
@@ -240,27 +308,101 @@
     }
   }
 
+  const openedCards=new WeakMap();
+  // In a background tab the result button can be mounted without its lazy
+  // thumbnail. Only use the single output card of the matched record. Never
+  // click a reference, composer, regenerate button or an ambiguous card.
+  function singleJimengPreview(row,prompt) {
+    if (!row?.isConnected || !prompt?.trim() || !normalize(row.textContent).includes(normalize(prompt))) return;
+    const cards=all('[data-generated-record-body] [class*="image-record-item"] [role=button][class*="image-card-container"]',row);
+    globalThis.__pixelFlowCards=cards.length;
+    if (cards.length!==1 || cards[0].getAttribute("aria-disabled")==="true") return;
+    const dialog=find('[role=dialog]');
+    const card=cards[0];
+    if (!dialog) {
+      if (Date.now()-(openedCards.get(card)??0)<4000) return;
+      openedCards.set(card,Date.now());
+      card.scrollIntoView?.({block:"center",behavior:"instant"});
+      card.click();
+      return;
+    }
+    if (!openedCards.has(card) || !normalize(dialog.textContent).includes(normalize(prompt))) return;
+    const imgs=all('[class*="image-player-content"] [aria-label="预览 · 图片"] img,[class*="image-player-image"] img',dialog);
+    const sources=jimengSources(imgs);
+    if (sources.length!==1) return;
+    return imgs.find(i=>(i.currentSrc||i.src)===sources[0]);
+  }
   async function jimengDetail(image, src) {
-    // The detail viewer uses its own signed URL. Accept only the same underlying asset.
-    if (!image || !image.isConnected || find('[role=dialog]')) return src;
-    const assetKey=url=>new URL(url).pathname.split("~")[0];
+    if (!image?.isConnected && !find('[role=dialog]')) throw Error("即梦未找到对应的生成图");
+    const assetKey=url=>new URL(url).pathname.split("~")[0].split("/").at(-1);
     const key=assetKey(src);
-    try {
-      image.click();
-      const detail=await waitFor(()=>all('[role=dialog] img').find(candidate=>
-        candidate.complete && candidate.naturalWidth>image.naturalWidth &&
-        /^https:\/\/p\d+-dreamina-sign\.byteimg\.com\/tos-/.test(candidate.src) &&
-        assetKey(candidate.src)===key),"未取得更高分辨率",4200);
-      return detail.src;
-    } catch { return src; }
+    let nextClick=0;
+    return waitFor(()=>{
+      if (!find('[role=dialog]') && image?.isConnected && image.complete && image.naturalWidth &&
+          Date.now()>=nextClick) {
+        nextClick=Date.now()+3500;
+        image.click();
+      }
+      return all('[role=dialog]').find(dialog=>
+      all('img',dialog).some(i=>{
+        if (!i.src || assetKey(i.src)!==key) return false;
+        if (i.loading==="lazy") i.loading="eager";
+        return i.complete && i.naturalWidth>0;
+      }) &&
+      all("button",dialog).some(b=>visible(b)&&!b.disabled&&(b.ariaLabel==="下载"||b.innerText.trim()==="下载")));},
+      "即梦未加载对应原图的下载按钮，未回传预览",18000);
+  }
+
+  async function prepareJimengDownload(image,src) {
+    const tile=image?.closest?.('[class*="image-record-item"]');
+    const card=image?.closest?.('[role=button][class*="image-card-container"]');
+    if(tile && card && image.isConnected && !find('[role=dialog]')) {
+      const rect=image.getBoundingClientRect();
+      const pos={clientX:rect.x+rect.width/2,clientY:rect.y+rect.height/2,view:window};
+      for(const type of ["pointerover","mouseover","pointerenter","mouseenter","pointermove","mousemove"]){
+        const Constructor=type.startsWith("pointer")?PointerEvent:MouseEvent;
+        image.dispatchEvent(new Constructor(type,{...pos,bubbles:!type.endsWith("enter"),pointerType:"mouse"}));
+      }
+      const end=Date.now()+1800;
+      do {
+        const buttons=all('[role="button"][aria-label="下载"],button[aria-label="下载"]',tile);
+        if (buttons.length===1 && !buttons[0].disabled && buttons[0].getAttribute("aria-disabled")!=="true" &&
+            image.isConnected && (image.currentSrc||image.src)===src) return {method:"hover"};
+        await sleep(120);
+      } while(Date.now()<end);
+    }
+    return {method:"detail",dialog:await jimengDetail(image,src)};
+  }
+
+  async function getJimengFiles(id,sources) {
+    const files=[];
+    for (const src of sources) {
+      const image=jmRows().filter(r=>rowId(r)===id).flatMap(row=>jmImages(row)).find(i=>(i.currentSrc||i.src)===src);
+      const {dialog,method}=await prepareJimengDownload(image,src);
+      try {
+        const file=await chrome.runtime.sendMessage({type:"JIMENG_DOWNLOAD",recordId:id,src,method});
+        if(!file?.base64)throw Error(file?.error||"即梦未返回原图");
+        files.push(file);
+      } finally {
+        if (dialog && sources.length>1) {
+          find('button[aria-label="关闭"]',dialog)?.click();
+          await waitFor(()=>!visible(dialog),"即梦详情未关闭",3000);
+        }
+      }
+    }
+    return files;
   }
 
   async function execute(input,resume) {
     const address={projectId:input.projectId,taskId:input.taskId,browserProvider:provider,studioRun:input.studioRun};
-    let conversationUrl;
+    let conversationUrl, rejected=false;
     const send=async body=>{
-      const reply=await chrome.runtime.sendMessage({...address,baseline:input.baseline,recordId:input.recordId,expectedCount:input.expectedCount,conversationUrl,...body});
-      if (!reply?.accepted) throw Error(reply?.error||"任务已失效");
+      const reply=await chrome.runtime.sendMessage({...address,baseline:input.baseline,recordId:input.recordId,initialWorkspace:input.initialWorkspace,expectedCount:input.expectedCount,conversationUrl,
+        mjAttempt:input.mjAttempt,mjStage:input.mjStage,...body});
+      if (!reply?.accepted) {
+        rejected=!!(input.mjAttempt!==undefined && !reply?.error);
+        throw Error(reply?.error||"任务已失效");
+      }
     };
     const status=(status,detail)=>send({type:"TASK_STATUS",status,detail});
     try {
@@ -268,13 +410,17 @@
       if (!resume) {
         const prepared=await (jm ? prepareJimeng : prepareMidjourney)(input,status);
         input.expectedCount=prepared.count;
+        if(jm) input.initialWorkspace=new URL(location.href).searchParams.get("workspace");
         input.baseline=jm ? jmRows().map(rowId) : [...new Set(jobLinks().map(jobId))];
         // Persist the observation state before the click. A navigation must never trigger a second click.
-        await status("generating","等待网页生成记录");
+        if (input.mjAttempt!==undefined) {
+          input.mjStage="dispatch";
+          await status("sending","等待 Midjourney 确认作品编号，未重复发送");
+        } else await status("generating","等待平台确认生成记录，未重复发送");
         input.submittedAt=Date.now();
         prepared.send();
       }
-      let last="", stableSince=0;
+      let last="", stableSince=0, lastRow;
       const end=input.startedAt+19*60_000;
       while (Date.now()<end) {
         checkErrors();
@@ -284,8 +430,9 @@
         }
         if (record) {
           conversationUrl=record.url;
-          if (!input.recordId) {
+          if (!input.recordId || (jm && record.id!==input.recordId)) {
             input.recordId=record.id;
+            if (input.mjAttempt!==undefined) input.mjStage="observing";
             await status("generating","已定位网页任务，等待生成完成");
             if (!jm) await releaseReferences(input.refs).catch(()=>{});
           }
@@ -296,28 +443,63 @@
               return;
             }
           } else {
-            const images=record.images.filter(i=>i?.complete && Math.min(i.naturalWidth,i.naturalHeight)>=256 &&
-              /^https:\/\/p\d+-dreamina-sign\.byteimg\.com\/tos-/.test(i.currentSrc||i.src));
-            const sources=[...new Set(images.map(i=>i.currentSrc||i.src))];
-            const signature=sources.join("|");
+            const row=jmRows().find(r=>rowId(r)===record.id);
+            if (document.hidden && row && row!==lastRow) {
+              lastRow=row;
+              row.scrollIntoView({block:"center",behavior:"instant"});
+            }
+            let sources=jimengSources(record.images);
+            if (!sources.length && input.expectedCount===1 && document.hidden &&
+                Date.now()-(input.submittedAt??input.startedAt)>12000) {
+              const preview=singleJimengPreview(row,input.prompt);
+              if (preview) sources=jimengSources([preview]);
+            }
+            globalThis.__pixelFlowLoaded=sources.length;
+            const signature=sources.map(src=>jmKey({src})).join("|");
             if (signature!==last) {last=signature;stableSince=Date.now();}
-            if (sources.length>=input.expectedCount && Date.now()-stableSince>=600) {
-              if (sources.length===1) sources[0]=await jimengDetail(images[0],sources[0]);
-              await send({type:"STUDIO_READY",sources});
+            if (sources.length===input.expectedCount && Date.now()-stableSince>=600) {
+              await send({type:"TASK_STATUS",status:"generating",detail:"正在核对即梦原图",collectingOriginals:true});
+              const originals=await getJimengFiles(record.id,sources);
+              await send({type:"STUDIO_READY",originals});
               return;
             }
           }
+        } else if(jm) {
+          last="";
+          globalThis.__pixelFlowLoaded=0;
         }
         await pageChange(650);
       }
       throw Error("等待生图超时，请检查网页记录，未自动重发");
     } catch (error) {
-      await send({type:"TASK_ERROR",reason:"studio_error",recovery:true,detail:error instanceof Error?error.message:String(error)}).catch(()=>{});
+      if (!rejected) await send({type:"TASK_ERROR",reason:"studio_error",recovery:true,detail:error instanceof Error?error.message:String(error)}).catch(()=>{});
     }
   }
 
   chrome.runtime.onMessage.addListener((input,_sender,reply)=>{
-    if (input.type==="CHECK_STUDIO") {reply({provider,active});return;}
+    if (jm && input.type==="FIND_JIMENG_FILE") {
+      void (async()=>{
+        let counters="";
+        const image=await waitFor(()=>{
+          const rows=uniqueJimengRows(jmRows());
+          counters="记录 "+rows.length;
+          const row=rows.find(r=>((!input.recordId && rows.length===1) || rowId(r)===input.recordId || (input.assetKey &&
+            all("img",r).some(i=>i.src.includes("/"+input.assetKey+"~")))) && matchesPrompt(r.textContent,input.prompt));
+          if (!row || !normalize(row.textContent).includes(normalize(input.prompt))) return;
+          if (document.hidden) row.scrollIntoView({block:"center",behavior:"instant"});
+          const imgs=jmImages(row);
+          const sources=jimengSources(imgs);
+          const preview=sources.length===0 && singleJimengPreview(row,input.prompt);
+          counters+="，图片 "+imgs.length+"，成图卡 "+(globalThis.__pixelFlowCards??0)+"，详情 "+Number(!!find('[role=dialog]'));
+          return preview || (sources.length===1 && imgs.find(i=>(i.currentSrc||i.src)===sources[0]));
+        },"即梦未找到同一生成记录的单图",18000).catch(error=>{throw Error(error.message+"（"+counters+"）")});
+        const src=image.currentSrc||image.src;
+        const {method}=await prepareJimengDownload(image,src);
+        return {src,method};
+      })().then(reply,error=>reply({error:String(error)}));
+      return true;
+    }
+    if (input.type==="CHECK_STUDIO") {reply({provider,active,protocol:2});return;}
     if (!["EXECUTE_STUDIO","RESUME_STUDIO"].includes(input.type) || input.browserProvider!==provider) return;
     if (active || !input.studioRun) {reply({accepted:false});return;}
     active=true;

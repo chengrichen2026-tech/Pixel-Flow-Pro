@@ -18,7 +18,7 @@ test("Gemini web mode is packaged and dispatched through its own local adapter",
   assert.match(background, /sendWithCurrentGeminiAdapter/);
   assert.match(background, /type: provider === "gemini" \? "EXECUTE_IN_GEMINI" : "EXECUTE_IN_CHATGPT"/);
   assert.match(background, /type: provider === "gemini" \? "RESUME_GEMINI_RESULT" : "RESUME_CHATGPT_RESULT"/);
-  assert.match(content, /GEMINI_ADAPTER_VERSION = 9/);
+  assert.match(content, /GEMINI_ADAPTER_VERSION = 13/);
   assert.match(content, /input\[type="file"\]/);
   assert.match(content, /generatedImages\(latest\)/);
   assert.match(content, /naturalWidth >= 256/);

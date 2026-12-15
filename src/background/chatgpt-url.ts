@@ -24,8 +24,8 @@ function studioUrl(url: string | undefined, provider: BrowserProvider): string |
     if (parsed.username || parsed.password || parsed.origin !== new URL(studioHome(provider)).origin) return;
     if (provider === "jimeng") {
       const workspace = parsed.searchParams.get("workspace");
-      if (parsed.pathname === "/ai-tool/generate" && workspace && /^\d+$/.test(workspace))
-        return parsed.origin + parsed.pathname + "?workspace=" + workspace;
+      if (/^\/ai-tool\/(?:home|generate)\/?$/.test(parsed.pathname) && workspace && /^\d+$/.test(workspace))
+        return parsed.origin + "/ai-tool/generate?workspace=" + workspace;
     } else if (/^\/jobs\/[a-f0-9-]{36}$/.test(parsed.pathname)) return parsed.origin + parsed.pathname;
   } catch { return; }
 }
@@ -59,10 +59,20 @@ export const safeBrowserUrl = (url: string | undefined, provider: BrowserProvide
   isStudio(provider) ? studioUrl(url, provider) ?? studioHome(provider) :
   provider === "gemini" ? safeGeminiUrl(url) : safeChatGptUrl(url);
 
+// The editor transitions through /generate without a workspace while creating a conversation.
+export function jimengEditorUrl(url?:string) {
+  if (!url) return false;
+  try {
+    const parsed=new URL(url);
+    return !parsed.username && !parsed.password && parsed.origin==="https://jimeng.jianying.com" &&
+      /^\/ai-tool\/(?:home|generate)\/?$/.test(parsed.pathname);
+  } catch { return false; }
+}
+
 export const expectedBrowserConversationMatches = (actualUrl: string | undefined, expectedUrl: string | undefined, provider: BrowserProvider): boolean =>
   isStudio(provider) ? Boolean(actualUrl && (studioUrl(expectedUrl, provider)
     ? studioUrl(actualUrl, provider) === studioUrl(expectedUrl, provider)
-    : actualUrl.split(/[?#]/)[0] === studioHome(provider).split("?")[0] || studioUrl(actualUrl, provider)))
+    : provider==="jimeng" ? jimengEditorUrl(actualUrl) : actualUrl.split(/[?#]/)[0] === studioHome(provider).split("?")[0] || studioUrl(actualUrl, provider)))
     : provider === "gemini" ? expectedGeminiConversationMatches(actualUrl, expectedUrl) : expectedChatGptConversationMatches(actualUrl, expectedUrl);
 
 export const concreteBrowserConversationUrl = (url: string | undefined, provider: BrowserProvider): string | undefined =>

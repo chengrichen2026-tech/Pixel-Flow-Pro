@@ -1,11 +1,12 @@
 // @ts-check
 (() => {
-  const GEMINI_ADAPTER_VERSION = 9;
+  const GEMINI_ADAPTER_VERSION = 13;
   const scope = globalThis;
-  const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+  const sleep = ms => globalThis.__pixelFlowDelay?.(ms) ?? new Promise(resolve => setTimeout(resolve, ms));
   const taskKey = input => `${input.projectId}:${input.taskId}`;
   const activeTasks = scope.__pixelFlowGeminiActiveTasks ?? new Set();
   scope.__pixelFlowGeminiActiveTasks = activeTasks;
+  const downloading = new Set();
 
   class GeminiAdapterError extends Error {
     constructor(reason, message) {
@@ -24,8 +25,10 @@
 
   function sendButton() {
     const direct = document.querySelector('button[aria-label*="Send message" i], button[aria-label*="发送"], button.send-button, button[data-test-id="send-button"]');
-    if (direct instanceof HTMLButtonElement) return direct;
-    return [...document.querySelectorAll("button")].find(button => /^(send|发送)$/i.test(`${button.getAttribute("aria-label") || ""} ${button.textContent || ""}`.trim()) || button.querySelector('mat-icon[data-mat-icon-name="send"], mat-icon[fonticon="send"]'));
+    if (direct instanceof HTMLButtonElement && direct.getClientRects().length > 0) return direct;
+    return [...document.querySelectorAll("button")].find(button => button.getClientRects().length > 0 &&
+      (/^(send( message)?|发送(消息)?)$/i.test(button.getAttribute("aria-label")?.trim() || button.textContent?.trim() || "") ||
+       button.querySelector('mat-icon[data-mat-icon-name="send"], mat-icon[fonticon="send"]')));
   }
 
   function stopButton() {
@@ -51,6 +54,7 @@
   function generatedImages(block) {
     if (!block) return [];
     const candidates = [...block.querySelectorAll('img[alt*="generated" i], img[alt*="生成"], .generated-image img, img[src*="googleusercontent.com"]')];
+    for (const image of candidates) if (!image.complete && image.loading==="lazy") image.loading="eager";
     return [...new Map(candidates.filter(image => {
       const src = image.currentSrc || image.src || "";
       const marked = /generated|生成|ai/i.test(`${image.alt || ""} ${image.getAttribute("aria-label") || ""}`);
@@ -304,20 +308,28 @@
     return { base64: btoa(binary), mimeType: blob.type || "image/png" };
   }
 
+  function waitForChange() {
+    if (globalThis.__pixelFlowDelay || !document.hidden || !document.body) return sleep(750);
+    return new Promise(resolve=>{
+      const finish=()=>{clearTimeout(timer); observer.disconnect();resolve(undefined)};
+      const observer=new MutationObserver(finish);
+      const timer=setTimeout(finish,750);
+      observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:["src","aria-busy","aria-label"]});
+    });
+  }
   async function waitForResult(input, previousResponseCount, timeoutMs = 10 * 60_000) {
     const started = Date.now();
     let stableSource = "";
-    let stableCount = 0;
+    let stableSince = 0;
     while (Date.now() - started < timeoutMs) {
       const blocks = responseBlocks();
       const latest = blocks.at(-1);
       const images = blocks.length > previousResponseCount ? generatedImages(latest).filter(image =>
         !input.previousImages?.includes(image.currentSrc || image.src)) : [];
       const signature = images.map(image => image.currentSrc || image.src).join("|");
-      if (signature && signature === stableSource && !stopButton()) stableCount += 1;
-      else stableCount = 0;
-      stableSource = signature;
-      if (images.length && stableCount >= 2) {
+      if (signature!==stableSource) {stableSince=Date.now();stableSource=signature;}
+      if (images.length && !stopButton() && Date.now()-stableSince>=1300) {
+        downloading.add(taskKey(input));
         const payloads=[];
         for (const [index,image] of images.entries()) {
           const full=await chrome.runtime.sendMessage({type:"GEMINI_ORIGINAL",projectId:input.projectId,taskId:input.taskId,index}).catch(()=>null);
@@ -334,11 +346,20 @@
       if (blocks.length > previousResponseCount && !stopButton() && /无法.*(生成|图片)|can't.*generate|cannot.*generate|policy|政策/i.test(text)) {
         throw new GeminiAdapterError("content_policy", "Gemini 未生成图片：可能受到内容政策限制");
       }
-      await sleep(750);
+      await waitForChange();
     }
     throw new GeminiAdapterError("timeout", "等待 Gemini 生图结果超时");
   }
 
+  async function waitForAcknowledgement(count,initialUrl,timeout=90000) {
+    const until=Date.now()+timeout;
+    while(Date.now()<until) {
+      const address=conversationUrl().split(/[?#]/)[0];
+      if(responseBlocks().length>count || (address!==initialUrl && /^https:\/\/gemini\.google\.com\/app\/[\w-]+$/.test(address))) return;
+      await waitForChange();
+    }
+    throw new GeminiAdapterError("send_unconfirmed","Gemini 未确认接收提示词，已停止自动发送，请检查网页记录");
+  }
   async function submitTask(input) {
     const key = taskKey(input);
     if (activeTasks.has(key)) return { accepted: true, duplicate: true };
@@ -359,13 +380,26 @@
         target = await waitForEditor();
         if (!promptMatches(target,prompt)) await setPrompt(target,prompt);
       }
+      // A text-only prompt can be filled before the initial composer is replaced.
+      // Wait for the final enabled control and re-check the text before a single dispatch.
+      await waitForSendButton(target, prompt);
+      await sleep(600);
+      const settled=await waitForEditor(5000);
+      if (settled!==target) {
+        if (promptText(settled).trim() && !promptMatches(settled,prompt)) throw Error("Gemini 编辑器内容已变化，未发送");
+        if (!promptMatches(settled,prompt)) await setPrompt(settled,prompt);
+        target=settled;
+      }
       const button = await waitForSendButton(target, prompt);
-      if (!button.isConnected || !target.isConnected || attachmentPreviewCount() !== (input.images?.length || 0)) {
+      if (!button.isConnected || !target.isConnected || visibleUploadBusy(composerRoot()) ||
+          attachmentPreviewCount() !== (input.images?.length || 0)) {
         throw new GeminiAdapterError("upload_failed","Gemini 输入栏或参考图数量变化，未发送");
       }
+      const initialUrl=conversationUrl().split(/[?#]/)[0];
+      button.focus({preventScroll:true});
       button.click();
-      await sleep(500);
-      await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "generating", previousResponseCount, previousImages });
+      await waitForAcknowledgement(previousResponseCount,initialUrl);
+      await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "generating", detail:"Gemini 已接收提示词，等待生成", previousResponseCount, previousImages });
       const result = await waitForResult(input, previousResponseCount);
       await pageMessage({ type: "TASK_RESULT", projectId: input.projectId, taskId: input.taskId, ...result });
       return { accepted: true };
@@ -380,6 +414,7 @@
       }).catch(() => {});
       return { accepted: false, error: error instanceof Error ? error.message : String(error) };
     } finally {
+      downloading.delete(key);
       activeTasks.delete(key);
     }
   }
@@ -396,6 +431,7 @@
       await pageMessage({ type: "TASK_ERROR", projectId: input.projectId, taskId: input.taskId, reason: error instanceof GeminiAdapterError ? error.reason : "gemini_error", detail: error instanceof Error ? error.message : String(error), recovery: true }).catch(() => {});
       return { accepted: false, error: error instanceof Error ? error.message : String(error) };
     } finally {
+      downloading.delete(key);
       activeTasks.delete(key);
     }
   }
@@ -418,7 +454,7 @@
       return true;
     }
     if (message?.type === "CHECK_GEMINI_ADAPTER") {
-      sendResponse({ adapterVersion: GEMINI_ADAPTER_VERSION, submitActive: activeTasks.has(taskKey(message)), url: conversationUrl() });
+      sendResponse({ adapterVersion: GEMINI_ADAPTER_VERSION, submitActive: activeTasks.has(taskKey(message)), downloading:downloading.has(taskKey(message)), url: conversationUrl() });
       return false;
     }
     if (message?.type === "EXECUTE_IN_GEMINI") {

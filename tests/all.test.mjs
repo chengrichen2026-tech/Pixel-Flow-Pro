@@ -13,6 +13,8 @@ import "./asset-cleanup.test.mjs";
 import "./api-recovery.test.mjs";
 import "./src-generation-mode.test.mjs";
 import "./src-canvas-management.test.mjs";
+import "./canvas-viewport.test.mjs";
+import "./canvas-move.test.mjs";
 import "./src-history-clipboard.test.mjs";
 import "./src-asset-library.test.mjs";
 import "./native-entry.test.mjs";
