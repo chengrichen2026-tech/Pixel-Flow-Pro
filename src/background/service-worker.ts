@@ -2070,7 +2070,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
   }
   if (raw?.type === "WEB_IMG_STATUS" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
     void Promise.all([teamWebWorkerSettings(),teamGatewaySettings().catch(()=>null),schedulerReady,chrome.windows.getLastFocused().catch(()=>null)]).then(([settings,team,,window])=>sendResponse({
-      version: 37, canvasActive:sender.tab?.active, canvasWindowSelected:window?.id===sender.tab?.windowId, memberConfigured:Boolean(team), paired:Boolean(settings.deviceToken&&settings.workerId),
+      version: 38, canvasActive:sender.tab?.active, canvasWindowSelected:window?.id===sender.tab?.windowId, memberConfigured:Boolean(team), paired:Boolean(settings.deviceToken&&settings.workerId),
       webTaskActivations,
       webProgress:[...browserTaskMessages.entries()].filter(([,m])=>["jimeng","midjourney","gemini"].includes(m.browserProvider)).map(([key,m])=>({
         provider:m.browserProvider,taskId:m.taskId,phase:m.phase,recordFound:!!m.recordId,refreshes:m.feedRefreshCount||0,collecting:collectingWebImages.has(key),

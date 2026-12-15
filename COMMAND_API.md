@@ -102,7 +102,7 @@ MCP 配置位于 `~/.codex/config.toml` 的 `[mcp_servers.pixel-flow]`。新建 
 
 getState 返回 canvasMoveVersion 为 1 时，画布支持多选移动一次保存和一次撤销。node.move 继续用于单节点移动。
 
-使用 task.create。本地 generationMode 可选 browser、gemini、jimeng 或 midjourney。团队使用 generationMode 为 team_web，webProvider 可选 chatgpt、gemini、jimeng 或 midjourney。省略团队平台时默认 GPT。任务箱协议 v11 支持平台筛选，旧执行机仅领取 GPT。即梦按网页当前设置生成，不切换积分开关。网页任务请检查终态、结果节点及图片资产。
+使用 task.create。本地 generationMode 可选 browser、gemini、jimeng 或 midjourney。团队使用 generationMode 为 team_web，webProvider 可选 chatgpt、gemini、jimeng 或 midjourney。省略团队平台时默认 GPT。任务箱协议 v11 支持平台筛选，旧执行机仅领取 GPT。即梦生成按钮可用后等待 1.5 秒，若仍无法确认「0积分畅用」已开启且实际单价为 0/张，再等最多 12 秒。点击前再次核对，无法确认则停止，不切换积分开关。团队任务由执行机完成校验，各即梦执行机都需要更新并重载，可用 webimg.status 确认后台标识为 38。网页任务请检查终态、结果节点及图片资产。
 
 webimg.status 返回扩展后台版本、当前画布是否为活动标签页（canvasActive）、接单配置状态和队列数。Midjourney 按任务连接的图片自动替换输入区旧附件。网页已完成但下载失败时，使用 task.recoverMidjourney 和 taskId 补取同一条记录的 4 张图。后续重试失败或取消且没有新记录时，仍可按原卡片对应的任务地址恢复。恢复不提交新生图。成功后回读 run.list 与 getImage。
 

@@ -309,7 +309,7 @@ test("MJ retry reuses three verified slots in the same run and requests only the
 function adapter(jm,rows=[]) {
   const scope={URL,location:{hostname:jm?"jimeng.jianying.com":"www.midjourney.com"},document:{querySelectorAll:()=>rows},getComputedStyle:()=>({visibility:"visible"})};
   const src=readFileSync(new URL("../src/adapters/studio-content-script.js",import.meta.url),"utf8");
-  vm.runInNewContext(src.slice(0,src.indexOf("  chrome.runtime.onMessage.addListener"))+"Object.assign(globalThis,{prepareJimeng,prepareMidjourney,releaseReferences,mjPrompt,recordFor,jimengDetail,midjourneyReady,jimengSources,singleJimengPreview,prepareJimengDownload});})();",scope);
+  vm.runInNewContext(src.slice(0,src.indexOf("  chrome.runtime.onMessage.addListener"))+"Object.assign(globalThis,{checkErrors,prepareJimeng,prepareMidjourney,releaseReferences,mjPrompt,recordFor,jimengDetail,midjourneyReady,jimengSources,singleJimengPreview,prepareJimengDownload});})();",scope);
   return scope;
 }
 function mjFixture(draft="",bulk=true) {
@@ -482,25 +482,85 @@ test("Midjourney uses the owned job page, preserves bytes, rejects unrelated pag
   assert.equal(await read(job,1),undefined);
   assert.deepEqual(urls,["https://cdn.midjourney.com/"+job+"/0_2.jpeg"]);
 });
-test("Jimeng sends once without depending on the credit toggle or price",async()=>{
+function jimengComposer() {
  const ctx=adapter(true);
  const visible={getClientRects:()=>[1],isConnected:true};
  const editor={...visible,innerText:"",textContent:"",focus(){}};
- let clicks=0;
- const submit={...visible,click(){clicks++}};
+ const state={now:0,clicks:0,checked:"true",prices:["0/张"],notice:""};
+ ctx.Date={now:()=>state.now};
+ ctx.__pixelFlowDelay=async ms=>{state.now+=ms;state.change?.(state)};
+ const submit={...visible,click(){state.clicks++}};
  const root={querySelectorAll(selector){
-   assert.doesNotMatch(selector,/switch|积分|price/);
    if(selector.includes("contenteditable"))return [editor];
    if(selector.includes("generator.submit"))return [submit];
+   if(selector.includes("0积分畅用"))return state.checked==null?[]:[{...visible,getAttribute:key=>key==="aria-checked"?state.checked:null,click:()=>assert.fail("never change the plan")}];
+   if(selector.includes("actual-credits"))return state.prices.map(innerText=>({...visible,innerText}));
    return [];
  }};
- ctx.document={querySelectorAll:sel=>sel.includes("data-generator-type")?[root]:[],execCommand:(_op,_ui,text)=>{editor.textContent=text;return true}};
- const {send}=await ctx.prepareJimeng({prompt:"蓝瓶",images:[],ratio:"auto"},async()=>{});
+ ctx.document={querySelectorAll:sel=>sel.includes("data-generator-type")?[root]:sel.includes("alert")?[{...visible,innerText:state.notice}]:[],execCommand:(_op,_ui,text)=>{editor.textContent=text;return true}};
+ const prepare=()=>ctx.prepareJimeng({prompt:"蓝瓶",images:[],ratio:"auto"},async()=>{});
+ return {ctx,state,submit,prepare};
+}
+test("Jimeng waits 1.5s after readiness even on a free page and sends once",async()=>{
+ const {state,prepare}=jimengComposer();
+ const {send}=await prepare();
+ assert.equal(state.now,1500);
  send();
- assert.equal(clicks,1);
- submit.disabled=true;
- assert.throws(send);
- assert.equal(clicks,1);
+ assert.throws(send,/未重复发送/);
+ assert.equal(state.clicks,1);
+});
+test("Jimeng waits through the initial 4/张 and a checked switch with stale pricing",async()=>{
+ const {state,prepare}=jimengComposer();
+ state.checked=null;state.prices=["4/张"];
+ state.change=s=>{
+   if(s.now>=1750)s.checked="true";
+   if(s.now>=2250)s.prices=["0/张"];
+ };
+ const {send}=await prepare();
+ assert.ok(state.now>=2250);
+ send();
+ assert.equal(state.clicks,1);
+});
+test("Jimeng refuses paid, disabled, absent and ambiguous pricing without toggling",async()=>{
+ for(const patch of [{checked:"false"},{checked:null},{prices:[]},{prices:["0/张","4/张"]},{prices:["10/张"]},{prices:["0.1/张"]},{prices:["0/张 5/张"]}]){
+   const {state,prepare}=jimengComposer();
+   Object.assign(state,patch);
+   await assert.rejects(prepare,/未提交/);
+   assert.equal(state.clicks,0);
+   assert.ok(state.now>=13500);
+ }
+});
+test("Jimeng rechecks the current price, switch and button after the worker acknowledges",async()=>{
+ for(const change of [(s,b)=>b.disabled=true,s=>s.checked="false",s=>s.prices=["4/张"]]){
+   const {state,prepare,submit}=jimengComposer();
+   const {send}=await prepare();
+   change(state,submit);
+   assert.throws(send,/未提交/);
+   assert.equal(state.clicks,0);
+ }
+});
+test("Jimeng reports credit notices only while awaiting a new record, still respects login",()=>{
+ const {ctx,state}=jimengComposer();
+ state.notice="积分不足";
+ assert.doesNotThrow(()=>ctx.checkErrors(false));
+ assert.throws(()=>ctx.checkErrors(true),/积分不足.*未确认生成记录/);
+ state.notice="请先登录";
+ assert.throws(()=>ctx.checkErrors(false),/登录/);
+});
+test("Local and team Jimeng dispatch reject old content scripts before sending",async()=>{
+ const prev=globalThis.chrome, calls=[];
+ let protocol=2;
+ globalThis.chrome={tabs:{sendMessage:async(_,m)=>{calls.push(m.type);return {provider:"jimeng",protocol,accepted:true}}}};
+ try{
+   for(const projectId of ["local","team"]){
+     const input={projectId,browserProvider:"jimeng"};
+     protocol=2;
+     await assert.rejects(connectStudio(1,input),/0 积分校验/);
+     protocol=3;
+     await connectStudio(1,input);
+     assert.deepEqual(calls.splice(0),["CHECK_STUDIO","CHECK_STUDIO","EXECUTE_STUDIO"]);
+   }
+ }finally{globalThis.chrome=prev;}
 });
 test("Only explicit open may activate a provider tab, including team jobs and Gemini downloads",async()=>{
  const worker=readFileSync(new URL("../src/background/service-worker.ts",import.meta.url),"utf8");

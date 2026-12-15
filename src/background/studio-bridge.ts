@@ -107,6 +107,7 @@ export async function connectStudio(tabId: number, message: Record<string, unkno
     state = await probe();
   }
   if (!state || state.provider !== message.browserProvider) throw new Error("无法连接目标生图页面");
+  if (message.browserProvider==="jimeng" && !resume && state.protocol!==3) throw new Error("即梦页面版本不支持 0 积分校验，未提交，请重新加载 Pixel Flow");
   if (message.mjAttempt!==undefined && state.protocol!==2) throw new Error("Midjourney 页面版本不匹配，未发送");
   if (state.active && resume) return;
   const result = await chrome.tabs.sendMessage(tabId, {...message, type: resume ? "RESUME_STUDIO" : "EXECUTE_STUDIO"});

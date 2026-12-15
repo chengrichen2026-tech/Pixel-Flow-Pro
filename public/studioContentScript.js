@@ -17,12 +17,17 @@
   const rowId = row => row.dataset.generatedRecordKey;
   let active = false;
 
-  function checkErrors() {
+  function checkErrors(awaitingRecord=false) {
     const notice = all('[role="alert"],[role="dialog"],.lv-message,.lv-notification').filter(visible)
       .map(node => node.innerText).join(" ");
     if (/安全验证|请完成验证|verify you are human|captcha/i.test(notice)) throw Error("请先在网页完成验证");
     if (/请先登录|登录后使用|sign in to|log in to/i.test(notice)) throw Error("请先在浏览器登录生图平台");
-    if (/积分不足|次数已用完|额度不足|out of fast hours|subscription required|purchase a plan/i.test(notice)) throw Error("网页生图额度不足或需要订阅");
+    // A page-wide credit reminder is not a rejection of a job already in progress.
+    if (jm && awaitingRecord) {
+      const reason=notice.match(/积分不足|次数已用完|额度不足/)?.[0];
+      if (reason) throw Error("即梦提交后提示「"+reason+"」，未确认生成记录，请检查网页，未重发");
+    }
+    if (!jm && /积分不足|次数已用完|额度不足|out of fast hours|subscription required|purchase a plan/i.test(notice)) throw Error("网页生图额度不足或需要订阅");
     if (/上传失败|无法上传|upload failed|invalid parameter|banned prompt|moderation alert/i.test(notice)) throw Error("网站拒绝了参考图或提示词，请检查网页提示");
   }
 
@@ -69,6 +74,32 @@
     if (visible(choice.parentElement)) trigger()?.click();
   }
 
+  // Jimeng paints a discounted price before the user's free plan loads.
+  // The switch can turn on a render before the actual price reaches zero.
+  function jimengPriceIssue(root) {
+    const switches=all('[role="switch"][aria-label="0积分畅用"]',root).filter(visible);
+    if (switches.length!==1) return "未识别到「0积分畅用」开关";
+    if (switches[0].getAttribute("aria-checked")!=="true") return "「0积分畅用」未开启";
+    const prices=all('[class*="actual-credits"]',root).filter(visible);
+    const price=prices.length===1 ? normalize(prices[0].innerText) : "";
+    if (!/^\d+(?:\.\d+)?\/张$/.test(price)) return "未能确认实际单价";
+    if (!/^0(?:\.0+)?\/张$/.test(price)) return "当前价格为 "+price+"，仅允许 0 积分";
+  }
+
+  async function waitForJimengSubmit(root) {
+    const ready=()=>find('button[data-testid="dreamina.generator.submit"]:not(:disabled)',root);
+    await waitFor(ready,"即梦生成按钮未就绪，未提交");
+    await sleep(1500);
+    const end=Date.now()+12000;
+    do {
+      checkErrors();
+      const button=ready();
+      if (button && !jimengPriceIssue(root)) return button;
+      await pageChange(250);
+    } while (Date.now()<end);
+    throw Error("即梦"+(jimengPriceIssue(root) || "生成按钮未就绪")+"，未提交");
+  }
+
   async function prepareJimeng(input, status) {
     await status("sending","等待即梦编辑器加载");
     const readyRoot=()=>all(rootSelector).find(current=>
@@ -97,11 +128,19 @@
     editor.focus();
     if (!document.execCommand("insertText",false,input.prompt)) throw Error("即梦无法填写提示词");
     await waitFor(()=>normalize(editor.textContent).includes(normalize(input.prompt)),"即梦提示词写入不完整",3500);
-    const submit=await waitFor(()=>find('button[data-testid="dreamina.generator.submit"]:not(:disabled)',root),"即梦生成按钮未就绪");
+    await status("sending","等待即梦确认 0 积分/张");
+    const submit=await waitForJimengSubmit(root);
     const count=Number(find('[aria-label^="选择生成数量"]',root)?.ariaLabel?.match(/\d+/)?.[0] || 1);
+    let sent=false;
     return {count,send:()=>{
+      if (sent) throw Error("即梦已提交，未重复发送");
       if (!submit.isConnected || submit.disabled || !editor.isConnected || !normalize(editor.textContent).includes(normalize(input.prompt))) throw Error("即梦输入栏或提示词发生变化，未提交");
       if (previews().length!==input.images.length) throw Error("即梦附件数不一致，未提交");
+      // The worker persists the baseline (and may wait for a team heartbeat)
+      // between preparation and the click. Recheck synchronously at dispatch.
+      const issue=jimengPriceIssue(root);
+      if (issue) throw Error("即梦"+issue+"，未提交");
+      sent=true;
       submit.click();
     }};
   }
@@ -423,8 +462,8 @@
       let last="", stableSince=0, lastRow;
       const end=input.startedAt+19*60_000;
       while (Date.now()<end) {
-        checkErrors();
         const record=recordFor(input);
+        checkErrors(!record && !input.recordId);
         if (!record && !input.recordId && Date.now()-(input.submittedAt??input.startedAt)>160000) {
           throw Error("未识别到新生成记录，请检查网页，未自动重复发送");
         }
@@ -499,7 +538,7 @@
       })().then(reply,error=>reply({error:String(error)}));
       return true;
     }
-    if (input.type==="CHECK_STUDIO") {reply({provider,active,protocol:2});return;}
+    if (input.type==="CHECK_STUDIO") {reply({provider,active,protocol:jm?3:2});return;}
     if (!["EXECUTE_STUDIO","RESUME_STUDIO"].includes(input.type) || input.browserProvider!==provider) return;
     if (active || !input.studioRun) {reply({accepted:false});return;}
     active=true;

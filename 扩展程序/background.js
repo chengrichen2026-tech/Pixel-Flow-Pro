@@ -4865,6 +4865,7 @@ async function connectStudio(tabId, message, resume = false) {
 		state = await probe();
 	}
 	if (!state || state.provider !== message.browserProvider) throw new Error("无法连接目标生图页面");
+	if (message.browserProvider === "jimeng" && !resume && state.protocol !== 3) throw new Error("即梦页面版本不支持 0 积分校验，未提交，请重新加载 Pixel Flow");
 	if (message.mjAttempt !== void 0 && state.protocol !== 2) throw new Error("Midjourney 页面版本不匹配，未发送");
 	if (state.active && resume) return;
 	if (!(await chrome.tabs.sendMessage(tabId, {
@@ -8492,7 +8493,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 			schedulerReady,
 			chrome.windows.getLastFocused().catch(() => null)
 		]).then(([settings, team, , window]) => sendResponse({
-			version: 37,
+			version: 38,
 			canvasActive: sender.tab?.active,
 			canvasWindowSelected: window?.id === sender.tab?.windowId,
 			memberConfigured: Boolean(team),
