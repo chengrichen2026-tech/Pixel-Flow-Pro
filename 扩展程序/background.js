@@ -303,7 +303,7 @@ function runEventPatch(event) {
 		const hasContent = event.images.length > 0 || Boolean(event.responseText?.trim());
 		return {
 			conversationUrl: event.conversationUrl,
-			detail: event.previewFallback ? "已回传预览，点击「取原图」重试完整尺寸下载" : hasContent ? null : "已完成，但没有生成内容"
+			detail: hasContent ? null : "已完成，但没有生成内容"
 		};
 	}
 	return {
@@ -4580,216 +4580,6 @@ async function sendWithCurrentChatGptAdapter(tabs, scripting, tabId, message, op
 	});
 }
 //#endregion
-//#region src/background/gemini-original.ts
-async function downloadGeminiOriginal(index, expectedUrl) {
-	if (location.origin !== "https://gemini.google.com" || location.href.split(/[?#]/)[0] !== expectedUrl) throw new Error("Gemini 对话已改变");
-	const block = Array.from(document.querySelectorAll("model-response")).at(-1);
-	const button = Array.from(block?.querySelectorAll("button[aria-label*=\"下载完整尺寸\"],button[aria-label*=\"Download full size\" i],button[aria-label*=\"Download full-size\" i]") ?? []).filter((b) => b.closest("single-image, generated-image, .image-container"))[index];
-	if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") throw new Error("未找到完整尺寸下载按钮");
-	const preview = button.closest("single-image, generated-image, .image-container")?.querySelector("img");
-	const minWidth = preview?.naturalWidth ?? 0;
-	const minHeight = preview?.naturalHeight ?? 0;
-	if (minWidth < 256 || minHeight < 256) throw new Error("Gemini 图片未就绪");
-	const create = URL.createObjectURL;
-	const originalFetch = window.fetch;
-	const presentClick = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, "click");
-	const presentDispatch = Object.getOwnPropertyDescriptor(HTMLAnchorElement.prototype, "dispatchEvent");
-	const anchorClick = HTMLAnchorElement.prototype.click;
-	const anchorDispatch = HTMLAnchorElement.prototype.dispatchEvent;
-	let timer = 0;
-	let listener;
-	const captured = /* @__PURE__ */ new Map();
-	const capture = (object) => {
-		const url = create.call(URL, object);
-		if (object instanceof Blob && object.size > 1e5 && /^(image\/|application\/octet-stream|$)/.test(object.type)) captured.set(url, object);
-		return url;
-	};
-	try {
-		const blob = await new Promise((resolve, reject) => {
-			timer = window.setTimeout(() => reject(/* @__PURE__ */ new Error("等待完整尺寸图片超时")), 24e3);
-			function accept(anchor) {
-				if (!anchor.href || location.href.split(/[?#]/)[0] !== expectedUrl) return false;
-				if (captured.has(anchor.href)) {
-					resolve(captured.get(anchor.href));
-					return true;
-				}
-				const url = new URL(anchor.href);
-				if (anchor.href.startsWith("blob:https://gemini.google.com/") || anchor.href.startsWith("data:image/") || url.protocol === "https:" && url.hostname.endsWith(".googleusercontent.com") && anchor.hasAttribute("download")) {
-					fetch(anchor.href).then((r) => r.blob()).then(resolve, reject);
-					return true;
-				}
-				return false;
-			}
-			HTMLAnchorElement.prototype.click = function() {
-				if (!accept(this)) anchorClick.call(this);
-			};
-			HTMLAnchorElement.prototype.dispatchEvent = function(event) {
-				if (event.type === "click" && accept(this)) return false;
-				return anchorDispatch.call(this, event);
-			};
-			listener = (event) => {
-				const anchor = event.target instanceof Element ? event.target.closest("a[download]") : null;
-				if (anchor instanceof HTMLAnchorElement && accept(anchor)) event.preventDefault();
-			};
-			document.addEventListener("click", listener, true);
-			URL.createObjectURL = (object) => {
-				const url = capture(object);
-				const file = captured.get(url);
-				if (file && location.href.split(/[?#]/)[0] === expectedUrl) createImageBitmap(file).then((bitmap) => {
-					const full = Math.abs(bitmap.width / bitmap.height - minWidth / minHeight) < .01 && bitmap.width >= minWidth && bitmap.height >= minHeight;
-					bitmap.close();
-					if (full) resolve(file);
-				}).catch(() => {});
-				return url;
-			};
-			window.fetch = async function(...args) {
-				const response = await originalFetch.apply(window, args);
-				if (response.ok && response.url && /^https:\/\/[a-z0-9.-]+\.googleusercontent\.com\//i.test(response.url) && /^image\//i.test(response.headers.get("content-type") || "")) response.clone().blob().then(async (file) => {
-					if (file.size < 1e5 || file.size > 33554432) return;
-					const bitmap = await createImageBitmap(file);
-					const same = bitmap.width >= minWidth && bitmap.height >= minHeight && Math.abs(bitmap.width / bitmap.height - minWidth / minHeight) < .01;
-					bitmap.close();
-					if (same && location.href.split(/[?#]/)[0] === expectedUrl) resolve(file);
-				}).catch(() => {});
-				return response;
-			};
-			button.click();
-		});
-		if (!blob.size || blob.size > 33554432) throw new Error("Gemini 原图大小异常");
-		const bitmap = await createImageBitmap(blob);
-		const width = bitmap.width, height = bitmap.height;
-		bitmap.close();
-		if (width < minWidth || height < minHeight) throw new Error("完整尺寸文件小于预览");
-		const bytes = new Uint8Array(await blob.arrayBuffer());
-		const mimeType = bytes[0] === 137 && bytes[1] === 80 ? "image/png" : bytes[0] === 255 && bytes[1] === 216 ? "image/jpeg" : bytes[0] === 82 && bytes[8] === 87 ? "image/webp" : "";
-		if (!mimeType) throw new Error("完整尺寸文件格式无效");
-		let binary = "";
-		for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
-		return {
-			base64: btoa(binary),
-			mimeType,
-			width,
-			height
-		};
-	} catch (error) {
-		return { error: String(error) };
-	} finally {
-		clearTimeout(timer);
-		URL.createObjectURL = create;
-		window.fetch = originalFetch;
-		if (presentClick) Object.defineProperty(HTMLAnchorElement.prototype, "click", presentClick);
-		else delete HTMLAnchorElement.prototype.click;
-		if (presentDispatch) Object.defineProperty(HTMLAnchorElement.prototype, "dispatchEvent", presentDispatch);
-		else delete HTMLAnchorElement.prototype.dispatchEvent;
-		if (listener) document.removeEventListener("click", listener, true);
-	}
-}
-function geminiDownloadUrl(item, since) {
-	if (!(Date.parse(item.startTime) >= since - 1e3) || item.byExtensionId) return;
-	if (item.referrer && !item.referrer.startsWith("https://gemini.google.com/")) return;
-	const url = item.finalUrl || item.url;
-	if (url.startsWith("blob:https://gemini.google.com/")) return url;
-	if (!/^https:\/\/[a-z0-9.-]+\.googleusercontent\.com\//i.test(url)) return;
-	if (!/Gemini_Generated_Image/i.test(item.filename) && !/\/(?:gg-dl|rd-gg-dl)\//i.test(url)) return;
-	return url;
-}
-async function signature(blob) {
-	const bitmap = await createImageBitmap(blob);
-	try {
-		const context = new OffscreenCanvas(16, 16).getContext("2d");
-		context.drawImage(bitmap, 0, 0, 16, 16);
-		return {
-			pixels: context.getImageData(0, 0, 16, 16).data,
-			width: bitmap.width,
-			height: bitmap.height
-		};
-	} finally {
-		bitmap.close();
-	}
-}
-async function readGeminiOriginal(tabId, index, expectedUrl) {
-	const [preview] = await chrome.scripting.executeScript({
-		target: { tabId },
-		args: [index],
-		func: async (i) => {
-			const img = Array.from(document.querySelectorAll("model-response")).at(-1)?.querySelectorAll("single-image img, generated-image img, .image-container img")[i];
-			if (!img?.naturalWidth) return;
-			const canvas = document.createElement("canvas");
-			canvas.width = 16;
-			canvas.height = 16;
-			const context = canvas.getContext("2d");
-			context.drawImage(img, 0, 0, 16, 16);
-			return {
-				pixels: Array.from(context.getImageData(0, 0, 16, 16).data),
-				width: img.naturalWidth,
-				height: img.naturalHeight
-			};
-		}
-	});
-	if (!preview.result) throw new Error("无法校验 Gemini 图片");
-	const sample = preview.result;
-	async function checked(blob) {
-		if (!blob.size || blob.size > 33554432 || !/^image\/(png|jpeg|webp)$/.test(blob.type)) throw new Error("原图文件无效");
-		const { pixels, width, height } = await signature(blob);
-		if (pixels.reduce((sum, value, i) => sum + Math.abs(value - sample.pixels[i]), 0) / pixels.length > 18 || width < sample.width || height < sample.height) throw new Error("原图与任务预览不匹配");
-		return {
-			base64: bytesToBase64(await blob.arrayBuffer()),
-			mimeType: blob.type,
-			width,
-			height
-		};
-	}
-	const started = Date.now();
-	const pending = /* @__PURE__ */ new Set();
-	const observe = (item) => {
-		const url = geminiDownloadUrl(item, started);
-		if (url) pending.add(url);
-	};
-	chrome.downloads.onCreated.addListener(observe);
-	try {
-		const [reply] = await chrome.scripting.executeScript({
-			target: { tabId },
-			world: "MAIN",
-			func: downloadGeminiOriginal,
-			args: [index, expectedUrl]
-		});
-		const result = reply?.result;
-		if (result?.base64 && result.base64.length < 45e6) return checked(decodeBase64(result.base64, result.mimeType));
-		(await chrome.downloads.search({
-			startedAfter: (/* @__PURE__ */ new Date(started - 1e3)).toISOString(),
-			limit: 12
-		})).forEach(observe);
-		for (const url of pending) try {
-			if (url.startsWith("blob:")) {
-				const [file] = await chrome.scripting.executeScript({
-					target: { tabId },
-					args: [url],
-					func: async (src) => {
-						const blob = await (await fetch(src)).blob();
-						return new Promise((resolve, reject) => {
-							const reader = new FileReader();
-							reader.onload = () => resolve(String(reader.result));
-							reader.onerror = () => reject(reader.error);
-							reader.readAsDataURL(blob);
-						});
-					}
-				});
-				const match = /^data:(image\/(?:png|jpeg|webp));base64,(.+)$/.exec(file.result || "");
-				if (match) return await checked(decodeBase64(match[2], match[1]));
-			} else {
-				const response = await fetch(url, {
-					credentials: "include",
-					signal: AbortSignal.timeout(15e3)
-				});
-				if (response.ok) return await checked(await response.blob());
-			}
-		} catch {}
-		throw new Error((result?.error || "未收到原图") + "，匹配到 " + pending.size + " 个下载");
-	} finally {
-		chrome.downloads.onCreated.removeListener(observe);
-	}
-}
-//#endregion
 //#region src/background/studio-bridge.ts
 var mjJobPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 function studioHasOwnRecord(m) {
@@ -5154,7 +4944,7 @@ function geminiNeedsRefresh(message, tab, probe, now) {
 	if (!url || !/^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+$/i.test(url)) return false;
 	return !message.expectedConversationUrl || message.expectedConversationUrl === "https://gemini.google.com/app" || message.expectedConversationUrl === url;
 }
-var isCurrentAdapter = (value) => Boolean(value && typeof value === "object" && value.adapterVersion === 13);
+var isCurrentAdapter = (value) => Boolean(value && typeof value === "object" && value.adapterVersion === 14);
 async function probeGeminiAdapter(tabs, tabId, message) {
 	try {
 		const state = await tabs.sendMessage(tabId, {
@@ -7724,56 +7514,6 @@ async function executeTeamTask(projectId, taskId, project, task) {
 		});
 	}
 }
-async function upgradeGeminiImage(projectId, taskId) {
-	await startupRecoveryReady;
-	const run = await taskRunRepository.latest(projectId, taskId);
-	const url = concreteBrowserConversationUrl(run?.conversationUrl, "gemini");
-	if (!url || run.provider !== "gemini" || run.status !== "completed") throw new Error("没有可读取的 Gemini 对话");
-	const original = (await projectRepository.loadProject(projectId))?.graph.nodes.filter((n) => n.kind === "result" && n.taskId === taskId).at(-1);
-	if (!original) throw new Error("没有可更新的 Gemini 结果");
-	const { tab } = await createWebTaskTab(url, "gemini", chrome.tabs);
-	try {
-		await waitForTabReady(tab.id);
-		await prepareSilentTab(tab.id, "gemini");
-		if (!(await chrome.tabs.sendMessage(tab.id, {
-			type: "WAIT_GEMINI_ORIGINAL",
-			projectId,
-			taskId
-		}))?.ready) throw new Error("Gemini 未提供可匹配的完整尺寸下载");
-		const payload = await readGeminiOriginal(tab.id, 0, url);
-		const blob = decodeBase64(payload.base64, payload.mimeType);
-		const currentBitmap = await createImageBitmap(await projectRepository.loadAsset(original.assetId));
-		const next = await createImageBitmap(blob);
-		const valid = next.width >= currentBitmap.width && next.height >= currentBitmap.height;
-		currentBitmap.close();
-		next.close();
-		if (!valid) throw new Error("下载尺寸小于现有图片");
-		await projectWrites.run(projectId, () => projectRepository.mutateGenerationState(projectId, async (current) => {
-			const live = await taskRunRepository.latest(projectId, taskId);
-			const result = current.graph.nodes.find((n) => n.id === original.id);
-			if (live?.id !== run.id || result?.assetId !== original.assetId) throw new Error("任务或结果已变更，停止更新");
-			result.assetId = await projectRepository.saveAsset(blob);
-			const task = current.graph.nodes.find((n) => n.id === taskId);
-			if (task) task.statusDetail = void 0;
-			await taskRunRepository.advance(live.id, "completed", { detail: null });
-			return current;
-		}));
-		await broadcast({
-			type: "TASK_STATUS",
-			projectId,
-			taskId,
-			persisted: true
-		});
-		return {
-			width: payload.width,
-			height: payload.height,
-			bytes: blob.size,
-			mimeType: blob.type
-		};
-	} finally {
-		await chrome.tabs.remove(tab.id).catch(() => {});
-	}
-}
 async function recoverJimengImage({ projectId, taskId, workspace, recordId, assetKey, checkOnly }) {
 	await startupRecoveryReady;
 	if (!/^\d+$/.test(workspace) || recordId && !/^[a-z0-9-]{12,64}$/i.test(recordId)) throw Error("即梦记录标识无效");
@@ -8451,25 +8191,6 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 		collectingWebImages.add(key);
 		active.downloadMethod = raw.method === "hover" ? "hover" : "detail";
 		readJimengOriginal(sender.tab.id, raw.src, active.downloadMethod).then(sendResponse, (error) => sendResponse({ error: String(error) })).finally(() => collectingWebImages.delete(key));
-		return true;
-	}
-	if (raw?.type === "GEMINI_ORIGINAL") {
-		const key = createTaskScopeKey(raw.projectId, raw.taskId);
-		const active = browserTaskMessages.get(key);
-		const url = concreteBrowserConversationUrl(sender.tab?.url, "gemini");
-		if (active?.browserProvider !== "gemini" || !tabRegistry.ownsTab(key, sender.tab?.id) || !url || !Number.isInteger(raw.index) || raw.index < 0 || raw.index > 9) return false;
-		collectingWebImages.add(key);
-		readGeminiOriginal(sender.tab.id, raw.index, url).then(sendResponse, (error) => sendResponse({ error: String(error) })).finally(() => collectingWebImages.delete(key));
-		return true;
-	}
-	if (raw?.type === "UPGRADE_GEMINI" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
-		upgradeGeminiImage(raw.projectId, raw.taskId).then((result) => sendResponse({
-			accepted: true,
-			...result
-		}), (error) => sendResponse({
-			accepted: false,
-			error: String(error)
-		}));
 		return true;
 	}
 	if (raw?.type === "RECOVER_JIMENG_FILE" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {

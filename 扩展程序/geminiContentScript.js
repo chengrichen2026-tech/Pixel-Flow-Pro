@@ -1,6 +1,6 @@
 // @ts-check
 (() => {
-  const GEMINI_ADAPTER_VERSION = 13;
+  const GEMINI_ADAPTER_VERSION = 14;
   const scope = globalThis;
   const sleep = ms => globalThis.__pixelFlowDelay?.(ms) ?? new Promise(resolve => setTimeout(resolve, ms));
   const taskKey = input => `${input.projectId}:${input.taskId}`;
@@ -264,33 +264,19 @@
     throw new GeminiAdapterError("selector_missing", "Gemini 没有识别已输入的提示词，请刷新标签页后重试");
   }
 
-  function geminiSources(image) {
-    const current=image.currentSrc || image.src;
-    const candidates=[current];
+  async function readGeminiImage(image) {
     try {
-      const url=new URL(current);
-      if (url.protocol==="https:" && url.hostname.endsWith(".googleusercontent.com")) {
-        const original=url.pathname.replace(/=(?:s\d+|w\d+(?:-h\d+)?)(?:-[a-z0-9]+)*$/i,"=s0");
-        if (original!==url.pathname) {url.pathname=original;candidates.unshift(url.href);}
+      const response = await fetch(image.currentSrc || image.src, { signal: AbortSignal.timeout(14000) });
+      if (response.ok) {
+        const blob = await response.blob();
+        if (blob.size && blob.size <= 30 * 1024 * 1024 && /^image\/(png|jpeg|webp)$/.test(blob.type)) {
+          const bitmap = await createImageBitmap(blob);
+          const valid = bitmap.width >= image.naturalWidth && bitmap.height >= image.naturalHeight;
+          bitmap.close();
+          if (valid) return blob;
+        }
       }
-    } catch { /* A rendered blob still works. */ }
-    return candidates;
-  }
-
-  async function bestGeminiImage(image) {
-    const sources=geminiSources(image);
-    for (const src of sources) {
-      try {
-        const response=await fetch(src,{signal:AbortSignal.timeout(14000)});
-        if (!response.ok) continue;
-        const blob=await response.blob();
-        if (!blob.size || blob.size>30*1024*1024 || !/^image\/(png|jpeg|webp)$/.test(blob.type)) continue;
-        const bitmap=await createImageBitmap(blob);
-        const valid=bitmap.width>=image.naturalWidth && bitmap.height>=image.naturalHeight;
-        bitmap.close();
-        if (valid) return blob;
-      } catch { /* Fall back to the rendered image, never resubmit. */ }
-    }
+    } catch { /* Fall back to the rendered image. */ }
     const canvas=document.createElement("canvas");
     canvas.width=image.naturalWidth;
     canvas.height=image.naturalHeight;
@@ -301,7 +287,7 @@
   }
 
   async function imageToPayload(image) {
-    const blob = await bestGeminiImage(image);
+    const blob = await readGeminiImage(image);
     const buffer = new Uint8Array(await blob.arrayBuffer());
     let binary = "";
     for (let offset = 0; offset < buffer.length; offset += 0x8000) binary += String.fromCharCode(...buffer.subarray(offset, offset + 0x8000));
@@ -330,17 +316,9 @@
       if (signature!==stableSource) {stableSince=Date.now();stableSource=signature;}
       if (images.length && !stopButton() && Date.now()-stableSince>=1300) {
         downloading.add(taskKey(input));
-        const payloads=[];
-        for (const [index,image] of images.entries()) {
-          const full=await chrome.runtime.sendMessage({type:"GEMINI_ORIGINAL",projectId:input.projectId,taskId:input.taskId,index}).catch(()=>null);
-          if (!full?.base64) {
-            payloads.push(await imageToPayload(image));
-            input.previewFallback=true;
-            continue;
-          }
-          payloads.push({base64:full.base64,mimeType:full.mimeType});
-        }
-        return { images: payloads, responseText: responseText(latest), previewFallback:input.previewFallback };
+        const payloads = [];
+        for (const image of images) payloads.push(await imageToPayload(image));
+        return { images: payloads, responseText: responseText(latest) };
       }
       const text = responseText(latest);
       if (blocks.length > previousResponseCount && !stopButton() && /无法.*(生成|图片)|can't.*generate|cannot.*generate|policy|政策/i.test(text)) {
@@ -439,20 +417,6 @@
   const previous = scope.__pixelFlowGeminiMessageListener;
   if (previous) chrome.runtime.onMessage.removeListener(previous);
   const listener = (message, _sender, sendResponse) => {
-    if (message?.type==="WAIT_GEMINI_ORIGINAL") {
-      void (async()=>{
-        for (let i=0;i<100;i++) {
-          const block=responseBlocks().at(-1);
-          if (block && generatedImages(block).length===1 && block.querySelector('button[aria-label*="下载完整尺寸"],button[aria-label*="Download full" i]')) {
-            sendResponse({ready:true});
-            return;
-          }
-          await sleep(300);
-        }
-        sendResponse({ready:false});
-      })();
-      return true;
-    }
     if (message?.type === "CHECK_GEMINI_ADAPTER") {
       sendResponse({ adapterVersion: GEMINI_ADAPTER_VERSION, submitActive: activeTasks.has(taskKey(message)), downloading:downloading.has(taskKey(message)), url: conversationUrl() });
       return false;

@@ -105,7 +105,7 @@ test("manual send keeps the task alive until the user submits and the result ret
   assert.match(content, /10 \* 6e4/);
   assert.match(background, /else if \(message\.type === "TASK_ERROR"\)/);
   assert.match(app, /taskRunStatus\(n\),active=isActiveTaskRun\(n\),statusText=taskStatusLabel\(n\)/);
-  assert.match(app, /role="status">\{configurationError\|\|n\.statusDetail\}/);
+  assert.match(app, /role="status">\{detail\}/);
 });
 
 test("ChatGPT send confirmation never falls back to native form submission", async () => {

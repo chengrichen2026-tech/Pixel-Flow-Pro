@@ -709,36 +709,3 @@ test("Jimeng never delivers a marked preview when the official file is unavailab
  const {jimengDetail}=adapter(true);
  await assert.rejects(jimengDetail(null,"preview"),/生成图/);
 });
-
-test("Gemini returns the full-size file and releases the temporary download listeners",async()=>{
-  const {downloadGeminiOriginal}=await import("../src/background/gemini-original.ts");
-  const url="https://gemini.google.com/app/example";
-  const bytes=new Uint8Array(120000);bytes.set([137,80,78,71]);
-  const blob=new Blob([bytes],{type:"image/png"});
-  class Link extends EventTarget { click(){} }
-  const old=Link.prototype.click;
-  const wrapper={querySelector:()=>({naturalWidth:1024,naturalHeight:1024})};
-  const fakeURL={createObjectURL:()=>"blob:"+url};
-  const create=fakeURL.createObjectURL;
-  let cleared=false;
-  const button={closest:()=>wrapper,getAttribute:()=>null,click:()=>fakeURL.createObjectURL(blob)};
-  const scope={URL:fakeURL,Blob,HTMLAnchorElement:Link,location:{href:url,origin:"https://gemini.google.com"},
-    document:{querySelectorAll:()=>[{querySelectorAll:()=>[button]}],addEventListener(){},removeEventListener(){cleared=true;}},
-    window:{setTimeout},clearTimeout,btoa,createImageBitmap:async()=>({width:2048,height:2048,close(){}})};
-  const download=vm.runInNewContext("("+downloadGeminiOriginal.toString()+")",{...scope,__name:x=>x});
-  const result=await download(0,url);
-  assert.equal(result.width,2048);
-  assert.equal(result.mimeType,"image/png");
-  assert.equal(cleared,true);
-  assert.equal(fakeURL.createObjectURL,create);
-  assert.equal(Link.prototype.click,old);
-});
-
-test("Gemini accepts only newly requested platform image downloads",async()=>{
- const {geminiDownloadUrl}=await import("../src/background/gemini-original.ts");
- const since=Date.now(), event={filename:"Gemini_Generated_Image.png",startTime:new Date(since).toISOString(),url:"https://lh3.googleusercontent.com/gg-dl/x"};
- assert.equal(geminiDownloadUrl(event,since),event.url);
- assert.equal(geminiDownloadUrl(event,since+5000),undefined);
- assert.equal(geminiDownloadUrl({...event,url:"https://other.test/gg-dl/x"},since),undefined);
- assert.equal(geminiDownloadUrl({...event,referrer:"https://other.test/"},since),undefined);
-});

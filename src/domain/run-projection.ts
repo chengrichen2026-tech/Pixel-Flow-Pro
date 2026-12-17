@@ -2,7 +2,7 @@ import { isTerminalRunStatus, legacyTaskStatusToRunStatus, runStatusToLegacyTask
 
 export type RunEvent =
   | { type: "TASK_STATUS"; status: LegacyTaskStatus; runStatus?: RunStatus; detail?: string; apiJobId?: string; conversationUrl?: string; clearApiJobId?: boolean }
-  | { type: "TASK_RESULT"; images: unknown[]; previewFallback?:boolean; responseText?: string; conversationUrl?: string }
+  | { type: "TASK_RESULT"; images: unknown[]; responseText?: string; conversationUrl?: string }
   | { type: "TASK_ERROR"; reason: string; detail?: string; conversationUrl?: string };
 
 export type RunProjectionRecord = {
@@ -45,7 +45,7 @@ export function runEventPatch(event: RunEvent): { providerJobId?: string | null;
     const hasContent = event.images.length > 0 || Boolean(event.responseText?.trim());
     return {
       conversationUrl: event.conversationUrl,
-      detail: event.previewFallback ? "已回传预览，点击「取原图」重试完整尺寸下载" : hasContent ? null : "已完成，但没有生成内容"
+      detail: hasContent ? null : "已完成，但没有生成内容"
     };
   }
   return { conversationUrl: event.conversationUrl, detail: event.detail ?? null };

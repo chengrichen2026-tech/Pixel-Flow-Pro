@@ -75,6 +75,12 @@ export const isActiveTaskRun = (task: { status: string; runtimeStatus?: RunStatu
   return Boolean(status && !["completed", "failed", "canceled"].includes(status));
 };
 
+export function taskCardDetail(task: { statusDetail?: string }): string | undefined {
+  // Old Gemini runs can still carry the retired download prompt.
+  if (task.statusDetail === "已回传预览，点击「取原图」重试完整尺寸下载") return undefined;
+  return task.statusDetail;
+}
+
 export function taskDetailTone(task:{status:string;runtimeStatus?:RunStatus},configurationError=''): 'is-error'|'is-success'|'is-progress'|'is-neutral' {
   if(configurationError)return 'is-error';
   const status=taskRunStatus(task);

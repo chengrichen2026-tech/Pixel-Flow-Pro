@@ -29,7 +29,6 @@ import { base64ToBytes, bytesToBase64, decodeBase64, sha256Hex } from "./binary"
 import { CHATGPT_ADAPTER_VERSION, isExtensionMessage } from "./protocol";
 import { concreteBrowserConversationUrl, concreteChatGptConversationUrl, expectedBrowserConversationMatches, expectedChatGptConversationMatches, resolveBrowserTaskConversationUrl, resolveTaskConversationUrl } from "./chatgpt-url";
 import { ChatGptAdapterReconnectError, probeAdapter, sendWithCurrentChatGptAdapter } from "./chatgpt-adapter-bridge";
-import { readGeminiOriginal } from "./gemini-original";
 import { connectStudio, midjourneyImages, probeMidjourneyOriginals, recoverableMidjourneyUrl, shouldRefreshMidjourney, jimengRecoveryWorkspace } from "./studio-bridge";
 import { canRestartMjComposer, acceptsMjEvent, pinnedMjJob, studioHasOwnRecord, studioClaimConflict } from "./studio-bridge";
 import { readJimengOriginal } from "./jimeng-original";
@@ -1401,43 +1400,6 @@ async function executeTeamTask(projectId, taskId, project, task) {
     });
   }
 }
-async function upgradeGeminiImage(projectId,taskId) {
-  await startupRecoveryReady;
-  const run=await taskRunRepository.latest(projectId,taskId);
-  const url=concreteBrowserConversationUrl(run?.conversationUrl,"gemini");
-  if (!url || run.provider!=="gemini" || run.status!=="completed") throw new Error("没有可读取的 Gemini 对话");
-  const project=await projectRepository.loadProject(projectId);
-  const original=project?.graph.nodes.filter(n=>n.kind==="result" && n.taskId===taskId).at(-1);
-  if (!original) throw new Error("没有可更新的 Gemini 结果");
-  const {tab}=await createWebTaskTab(url,"gemini",chrome.tabs);
-  try {
-    await waitForTabReady(tab.id);
-    await prepareSilentTab(tab.id,"gemini");
-    const state=await chrome.tabs.sendMessage(tab.id,{type:"WAIT_GEMINI_ORIGINAL",projectId,taskId});
-    if (!state?.ready) throw new Error("Gemini 未提供可匹配的完整尺寸下载");
-    const payload=await readGeminiOriginal(tab.id,0,url);
-    const blob=decodeBase64(payload.base64,payload.mimeType);
-    const currentBitmap=await createImageBitmap(await projectRepository.loadAsset(original.assetId));
-    const next=await createImageBitmap(blob);
-    const valid=next.width>=currentBitmap.width && next.height>=currentBitmap.height;
-    currentBitmap.close();next.close();
-    if (!valid) throw new Error("下载尺寸小于现有图片");
-    await projectWrites.run(projectId,()=>projectRepository.mutateGenerationState(projectId,async current=>{
-      const live=await taskRunRepository.latest(projectId,taskId);
-      const result=current.graph.nodes.find(n=>n.id===original.id);
-      if (live?.id!==run.id || result?.assetId!==original.assetId) throw new Error("任务或结果已变更，停止更新");
-      result.assetId=await projectRepository.saveAsset(blob);
-      const task=current.graph.nodes.find(n=>n.id===taskId);
-      if(task) task.statusDetail=undefined;
-      await taskRunRepository.advance(live.id,"completed",{detail:null});
-      return current;
-    }));
-    await broadcast({type:"TASK_STATUS",projectId,taskId,persisted:true});
-    return {width:payload.width,height:payload.height,bytes:blob.size,mimeType:blob.type};
-  } finally {
-    await chrome.tabs.remove(tab.id).catch(()=>{});
-  }
-}
 async function recoverJimengImage({projectId,taskId,workspace,recordId,assetKey,checkOnly}) {
   await startupRecoveryReady;
   if (!/^\d+$/.test(workspace) || (recordId && !/^[a-z0-9-]{12,64}$/i.test(recordId))) throw Error("即梦记录标识无效");
@@ -2042,21 +2004,6 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
     active.downloadMethod=raw.method==="hover"?"hover":"detail";
     void readJimengOriginal(sender.tab.id,raw.src,active.downloadMethod).then(sendResponse,error=>sendResponse({error:String(error)}))
       .finally(()=>collectingWebImages.delete(key));
-    return true;
-  }
-  if (raw?.type === "GEMINI_ORIGINAL") {
-    const key=createTaskScopeKey(raw.projectId,raw.taskId);
-    const active=browserTaskMessages.get(key);
-    const url=concreteBrowserConversationUrl(sender.tab?.url,"gemini");
-    if (active?.browserProvider!=="gemini" || !tabRegistry.ownsTab(key,sender.tab?.id) || !url ||
-        !Number.isInteger(raw.index) || raw.index<0 || raw.index>9) return false;
-    collectingWebImages.add(key);
-    void readGeminiOriginal(sender.tab.id,raw.index,url).then(sendResponse,error=>sendResponse({error:String(error)})).finally(()=>collectingWebImages.delete(key));
-    return true;
-  }
-  if (raw?.type === "UPGRADE_GEMINI" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
-    void upgradeGeminiImage(raw.projectId,raw.taskId).then(
-      result=>sendResponse({accepted:true,...result}),error=>sendResponse({accepted:false,error:String(error)}));
     return true;
   }
   if (raw?.type==="RECOVER_JIMENG_FILE" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {

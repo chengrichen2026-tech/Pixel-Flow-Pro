@@ -18,7 +18,7 @@ test("Gemini web mode is packaged and dispatched through its own local adapter",
   assert.match(background, /sendWithCurrentGeminiAdapter/);
   assert.match(background, /type: provider === "gemini" \? "EXECUTE_IN_GEMINI" : "EXECUTE_IN_CHATGPT"/);
   assert.match(background, /type: provider === "gemini" \? "RESUME_GEMINI_RESULT" : "RESUME_CHATGPT_RESULT"/);
-  assert.match(content, /GEMINI_ADAPTER_VERSION = 13/);
+  assert.match(content, /GEMINI_ADAPTER_VERSION = 14/);
   assert.match(content, /input\[type="file"\]/);
   assert.match(content, /generatedImages\(latest\)/);
   assert.match(content, /naturalWidth >= 256/);
@@ -287,12 +287,55 @@ test("Gemini uses the same guarded local-web concurrency and persistent run mode
   assert.match(background, /concreteBrowserConversationUrl\(runtime\.conversationUrl, provider\)/);
 });
 
-test("Gemini prefers a full-size Google image and retains the visible fallback",async()=>{
-  const source=await readFile(new URL("src/adapters/gemini-content-script.js",root),"utf8");
-  const fn=vm.runInNewContext("("+source.slice(source.indexOf("function geminiSources"),source.indexOf("async function bestGeminiImage"))+")",{URL});
-  const preview="https://lh3.googleusercontent.com/gg/example=s512-rj?x=1";
-  assert.deepEqual([...fn({src:preview})],["https://lh3.googleusercontent.com/gg/example=s0?x=1",preview]);
-  assert.deepEqual([...fn({src:"https://other.test/img=s512"})],["https://other.test/img=s512"]);
-  assert.match(source,/blocks\.length > previousResponseCount \? generatedImages/);
-  assert.match(source,/input\.previousImages\?\.includes/);
+test("Gemini writes back new displayed images in order without requesting original downloads", async () => {
+  const source = await readFile(new URL("src/adapters/gemini-content-script.js", root), "utf8");
+  const section = source.slice(source.indexOf("async function readGeminiImage"), source.indexOf("async function waitForAcknowledgement"));
+  const shown = "https://lh3.googleusercontent.com/gg/example=s512-rj";
+  const image = { currentSrc: shown, naturalWidth: 512, naturalHeight: 512 };
+  const second = { ...image, currentSrc: "blob:https://gemini.google.com/second" };
+  const old = { ...image, currentSrc: "blob:https://gemini.google.com/old" };
+  const fetched = [];
+  let now = 0;
+  const run = vm.runInNewContext(section + "\nwaitForResult", {
+    Date: { now: () => now },
+    sleep: async ms => { now += ms; },
+    document: {
+      hidden: false,
+      createElement: () => ({
+        getContext: () => ({ drawImage: drawn => assert.equal(drawn, second) }),
+        toBlob: callback => callback(new Blob(["fallback"], { type: "image/png" }))
+      })
+    },
+    downloading: new Set(),
+    taskKey: input => input.taskId,
+    responseBlocks: () => [[], [old, image, second]],
+    generatedImages: block => block,
+    responseText: () => "generated",
+    stopButton: () => false,
+    AbortSignal,
+    createImageBitmap: async () => ({ width: 512, height: 512, close() {} }),
+    fetch: async url => {
+      fetched.push(url);
+      return { ok: url === shown, blob: async () => new Blob(["displayed"], { type: "image/webp" }) };
+    },
+    btoa
+  });
+  const result = await run({ taskId: "t", previousImages: [old.currentSrc] }, 1);
+  assert.deepEqual(fetched, [shown, second.currentSrc]);
+  assert.deepEqual(JSON.parse(JSON.stringify(result)), {
+    images: [
+      { base64: btoa("displayed"), mimeType: "image/webp" },
+      { base64: btoa("fallback"), mimeType: "image/png" }
+    ],
+    responseText: "generated"
+  });
+});
+
+test("Old Gemini download prompts are hidden while other task details still render", async () => {
+  const { taskCardDetail } = await import("../src/domain/generation-ui.ts");
+  const { runEventPatch } = await import("../src/domain/run-projection.ts");
+  assert.equal(taskCardDetail({ statusDetail: "已回传预览，点击「取原图」重试完整尺寸下载" }), undefined);
+  assert.equal(taskCardDetail({ statusDetail: "正在写回" }), "正在写回");
+  assert.equal(runEventPatch({ type: "TASK_RESULT", images: [{}] }).detail, null);
+  assert.equal(runEventPatch({ type: "TASK_RESULT", images: [] }).detail, "已完成，但没有生成内容");
 });

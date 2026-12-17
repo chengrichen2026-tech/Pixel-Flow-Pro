@@ -109,7 +109,6 @@ async function executeOne(command:Record<string,unknown>):Promise<Record<string,
     const library=readLocalLibrary();for(const prompt of library.prompts||[])if(prompt.exampleAssetId)referenced.add(String(prompt.exampleAssetId));for(const media of library.media||[])if(media.assetId)referenced.add(String(media.assetId));
     const existing=await db.assets.bulkGet(requested),deletable=requested.filter((assetId,index)=>existing[index]&&!referenced.has(assetId)),retained=requested.filter(assetId=>referenced.has(assetId)),missing=requested.filter((_,index)=>!existing[index]);await db.assets.bulkDelete(deletable);return{requestedAssetIds:requested,deletedAssetIds:deletable,retainedReferencedAssetIds:retained,missingAssetIds:missing}
   }
-  if(op==="task.geminiOriginal")return chrome.runtime.sendMessage({type:"UPGRADE_GEMINI",projectId:store.project?.id,taskId:String(command.taskId)});
   if(op==="task.recoverJimeng"||op==="task.checkJimengOriginal")return chrome.runtime.sendMessage({type:"RECOVER_JIMENG_FILE",projectId:store.project?.id,taskId:String(command.taskId),workspace:String(command.workspace),recordId:String(command.recordId||""),assetKey:command.assetKey,checkOnly:op==="task.checkJimengOriginal"});
   if(op==="task.recoverMidjourney"){
     const result=await chrome.runtime.sendMessage({type:"RECOVER_MJ_IMAGES",projectId:store.project?.id,taskId:String(command.taskId)});
