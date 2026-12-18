@@ -1,9 +1,9 @@
-import { concreteBrowserConversationUrl, expectedBrowserConversationMatches, safeBrowserUrl, type BrowserProvider } from "./chatgpt-url.ts";
+import { isStudio, concreteBrowserConversationUrl, expectedBrowserConversationMatches, safeBrowserUrl, type BrowserProvider } from "./chatgpt-url.ts";
 
 type TabEntry = { tabId?: number; conversationUrl: string; provider: BrowserProvider; reloadSafe: boolean };
 type TabGrouping = { group?(tabId: number): Promise<void>; managedTabs?(): Promise<chrome.tabs.Tab[]> };
 
-// Use an inactive tab even for downloads. An unfocused popup still flashes on Windows.
+// Executions never select a tab. Only an explicit open() can activate one.
 export async function createWebTaskTab(url:string,provider:BrowserProvider,tabs:typeof chrome.tabs) {
   if ((provider==="midjourney" && url==="https://www.midjourney.com/imagine") ||
       (provider==="jimeng" && url==="https://jimeng.jianying.com/ai-tool/home?type=image")) url+="#pixel-flow-create";
@@ -49,6 +49,15 @@ export class TabRegistry {
     return this.ensure(taskId, undefined, provider);
   }
 
+  // Only mark execution tabs. Opening a conversation from the canvas never
+  // installs background rendering in an ordinary user tab.
+  async launch(taskId: string, conversationUrl: string | undefined, provider: BrowserProvider) {
+    if (isStudio(provider)) return this.fresh(taskId, provider);
+    if (provider !== "gemini") return this.ensure(taskId, conversationUrl, provider);
+    const url = concreteBrowserConversationUrl(conversationUrl, provider) ?? safeBrowserUrl(undefined, provider);
+    return this.create(taskId, provider, url, "#pixel-flow-gemini");
+  }
+
   async ensure(taskId: string, conversationUrl?: string, requestedProvider?: BrowserProvider): Promise<{ tabId: number; conversationUrl: string }> {
     const mapped = this.taskTabs.get(taskId);
     const provider = requestedProvider ?? mapped?.provider ?? "chatgpt";
@@ -85,11 +94,16 @@ export class TabRegistry {
         }
       } catch { /* create a fresh tab below */ }
     }
-    const {tab}=await createWebTaskTab(expectedUrl,provider,this.tabs);
+    return this.create(taskId, provider, expectedUrl);
+  }
+
+  private async create(taskId: string, provider: BrowserProvider, url: string, marker = "") {
+    const {tab} = await createWebTaskTab(url + marker, provider, this.tabs);
     if (tab.id === undefined) throw new Error("浏览器没有返回新标签页编号");
-    this.taskTabs.set(taskId, { tabId: tab.id, conversationUrl: tab.url ?? expectedUrl, provider, reloadSafe: true });
+    const conversationUrl = marker ? url : tab.url ?? url;
+    this.taskTabs.set(taskId, { tabId: tab.id, conversationUrl, provider, reloadSafe: true });
     await this.groupTab(tab.id);
-    return { tabId: tab.id, conversationUrl: tab.url ?? expectedUrl };
+    return { tabId: tab.id, conversationUrl };
   }
 
   async assertExpected(tabId: number, conversationUrl?: string, provider: BrowserProvider = "chatgpt"): Promise<void> {

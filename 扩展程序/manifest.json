@@ -17,8 +17,8 @@
   },
   "content_scripts": [
     {
-      "matches": ["https://jimeng.jianying.com/ai-tool/*","https://www.midjourney.com/imagine*"],
-      "js": ["jimengRender.js"],
+      "matches": ["https://jimeng.jianying.com/ai-tool/*","https://www.midjourney.com/imagine*","https://gemini.google.com/app*"],
+      "js": ["webTaskRender.js"],
       "world": "MAIN",
       "run_at": "document_start"
     },
@@ -35,7 +35,7 @@
     {
       "matches": ["https://gemini.google.com/*"],
       "js": ["geminiContentScript.js"],
-      "run_at": "document_idle"
+      "run_at": "document_end"
     }
   ]
 }

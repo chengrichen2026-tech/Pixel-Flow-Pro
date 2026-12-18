@@ -4513,7 +4513,7 @@ function resolveBrowserTaskConversationUrl(message, senderUrl, provider) {
 	if (isStudio(provider)) return studioUrl(message.conversationUrl, provider) ?? studioUrl(senderUrl, provider);
 	if (provider === "chatgpt") return resolveTaskConversationUrl(message, senderUrl);
 	if (message.type === "TASK_ERROR" && message.reason === "conversation_unavailable") return void 0;
-	return concreteGeminiConversationUrl(message.conversationUrl) ?? concreteGeminiConversationUrl(senderUrl) ?? (senderUrl?.startsWith("https://gemini.google.com/app") ? senderUrl : message.conversationUrl);
+	return concreteGeminiConversationUrl(message.conversationUrl) ?? concreteGeminiConversationUrl(senderUrl) ?? (senderUrl?.startsWith("https://gemini.google.com/app") ? senderUrl : message.conversationUrl)?.replace(/#pixel-flow-gemini$/, "");
 }
 //#endregion
 //#region src/background/chatgpt-adapter-bridge.ts
@@ -4944,7 +4944,7 @@ function geminiNeedsRefresh(message, tab, probe, now) {
 	if (!url || !/^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+$/i.test(url)) return false;
 	return !message.expectedConversationUrl || message.expectedConversationUrl === "https://gemini.google.com/app" || message.expectedConversationUrl === url;
 }
-var isCurrentAdapter = (value) => Boolean(value && typeof value === "object" && value.adapterVersion === 14);
+var isCurrentAdapter = (value) => Boolean(value && typeof value === "object" && value.adapterVersion === 17);
 async function probeGeminiAdapter(tabs, tabId, message) {
 	try {
 		const state = await tabs.sendMessage(tabId, {
@@ -4957,6 +4957,16 @@ async function probeGeminiAdapter(tabs, tabId, message) {
 		return;
 	}
 }
+async function waitForGeminiPage(tabs, tabId, task) {
+	const deadline = Date.now() + 3e4;
+	while (Date.now() < deadline) {
+		const tab = await tabs.get(tabId);
+		if (tab.status === "complete" && !tab.pendingUrl && tab.url !== "about:blank") return;
+		if (tab.url?.startsWith("https://gemini.google.com/app") && await probeGeminiAdapter(tabs, tabId, task)) return;
+		await new Promise((resolve) => setTimeout(resolve, 200));
+	}
+	throw new Error("等待 Gemini 任务页就绪超过 30 秒");
+}
 async function sendWithCurrentGeminiAdapter(tabs, scripting, tabId, message) {
 	if (!await probeGeminiAdapter(tabs, tabId, message)) {
 		await scripting.executeScript({
@@ -4968,6 +4978,24 @@ async function sendWithCurrentGeminiAdapter(tabs, scripting, tabId, message) {
 	return tabs.sendMessage(tabId, {
 		...message,
 		type: "EXECUTE_IN_GEMINI"
+	});
+}
+async function refreshGeminiView(tabs, task, owns) {
+	if (task?.browserProvider !== "gemini" || typeof task.tabId !== "number" || !owns()) return {
+		refreshed: false,
+		reason: "no_gemini_task"
+	};
+	const tab = await tabs.get(task.tabId);
+	const url = tab.url?.split(/[?#]/)[0].replace(/\/$/, "");
+	const expected = String(task.expectedConversationUrl || "").split(/[?#]/)[0].replace(/\/$/, "");
+	if (!owns() || tab.active || tab.id !== task.tabId || !url || !/^https:\/\/gemini\.google\.com\/app(?:\/[\w-]+)?$/.test(url) || expected && expected !== "https://gemini.google.com/app" && expected !== url) return {
+		refreshed: false,
+		reason: "not_background_task"
+	};
+	return tabs.sendMessage(task.tabId, {
+		type: "REFRESH_GEMINI_RENDER",
+		projectId: task.projectId,
+		taskId: task.taskId
 	});
 }
 //#endregion
@@ -5054,6 +5082,12 @@ var TabRegistry = class {
 		this.taskTabs.delete(taskId);
 		return this.ensure(taskId, void 0, provider);
 	}
+	async launch(taskId, conversationUrl, provider) {
+		if (isStudio(provider)) return this.fresh(taskId, provider);
+		if (provider !== "gemini") return this.ensure(taskId, conversationUrl, provider);
+		const url = concreteBrowserConversationUrl(conversationUrl, provider) ?? safeBrowserUrl(void 0, provider);
+		return this.create(taskId, provider, url, "#pixel-flow-gemini");
+	}
 	async ensure(taskId, conversationUrl, requestedProvider) {
 		const mapped = this.taskTabs.get(taskId);
 		const provider = requestedProvider ?? mapped?.provider ?? "chatgpt";
@@ -5108,18 +5142,22 @@ var TabRegistry = class {
 				};
 			}
 		} catch {}
-		const { tab } = await createWebTaskTab(expectedUrl, provider, this.tabs);
+		return this.create(taskId, provider, expectedUrl);
+	}
+	async create(taskId, provider, url, marker = "") {
+		const { tab } = await createWebTaskTab(url + marker, provider, this.tabs);
 		if (tab.id === void 0) throw new Error("浏览器没有返回新标签页编号");
+		const conversationUrl = marker ? url : tab.url ?? url;
 		this.taskTabs.set(taskId, {
 			tabId: tab.id,
-			conversationUrl: tab.url ?? expectedUrl,
+			conversationUrl,
 			provider,
 			reloadSafe: true
 		});
 		await this.groupTab(tab.id);
 		return {
 			tabId: tab.id,
-			conversationUrl: tab.url ?? expectedUrl
+			conversationUrl
 		};
 	}
 	async assertExpected(tabId, conversationUrl, provider = "chatgpt") {
@@ -6618,13 +6656,13 @@ async function reconcileBrowserTaskResults() {
 				const tab = await chrome.tabs.get(message.tabId);
 				const age = Date.now() - message.startedAt;
 				if (browserTaskMessages.get(key) !== message || collectingWebImages.has(key)) continue;
-				if (age > 12e5 || message.phase !== "submitted" && age > 24e4) {
+				if (age > 12e5 || message.phase !== "submitted" && age > (message.phase === "manual_action" ? 9e5 : 24e4)) {
 					await handlePageTaskMessage({
 						...message,
 						type: "TASK_ERROR",
 						reason: "timeout",
 						recovery: true,
-						detail: "Gemini 网页未返回确认或结果，请检查网页记录，未自动重发"
+						detail: "Gemini 网页未返回确认或结果，请检查网页记录，后台不会重新提交"
 					}, tab);
 					continue;
 				}
@@ -7090,10 +7128,20 @@ async function startActiveTeamWebJob(active) {
 	lastBrowserLaunchAt = Date.now();
 	const images = await downloadTeamWebInputs(active.job);
 	const provider = asWebProvider(active.job.webProvider);
-	const mapped = isStudio(provider) ? await tabRegistry.fresh(key, provider) : await tabRegistry.ensure(key, active.conversationUrl, provider);
+	const mapped = await tabRegistry.launch(key, active.conversationUrl, provider);
+	if (provider === "gemini" && activeTeamWebJobs.get(active.job.id) !== active) {
+		if (tabRegistry.ownsTab(key, mapped.tabId)) await tabRegistry.hibernate(key);
+		return;
+	}
 	prepareSilentTab(mapped.tabId, provider, true).catch(() => {});
 	await rememberActiveTab(key, mapped.tabId);
-	await waitForTabReady(mapped.tabId);
+	if (provider === "gemini") {
+		await waitForGeminiPage(chrome.tabs, mapped.tabId, {
+			projectId: TEAM_WEB_PROJECT_ID,
+			taskId: active.job.id
+		});
+		if (activeTeamWebJobs.get(active.job.id) !== active || !tabRegistry.ownsTab(key, mapped.tabId)) return;
+	} else await waitForTabReady(mapped.tabId);
 	await prepareSilentTab(mapped.tabId, provider);
 	const message = {
 		type: "EXECUTE_IN_CHATGPT",
@@ -7620,6 +7668,7 @@ async function recoverMidjourneyImages(projectId, taskId) {
 	});
 }
 async function executeTask(projectId, taskId) {
+	let geminiTabId;
 	const key = createTaskScopeKey(projectId, taskId);
 	try {
 		const project = await projectRepository.loadProject(projectId);
@@ -7650,7 +7699,14 @@ async function executeTask(projectId, taskId) {
 			clearApiJobId: true
 		});
 		const provider = localWebProvider(runtimeTask.generationMode);
-		const mapped = isStudio(provider) ? await tabRegistry.fresh(key, provider) : await tabRegistry.ensure(key, runtimeTask.conversationUrl, provider);
+		const mapped = await tabRegistry.launch(key, runtimeTask.conversationUrl, provider);
+		if (provider === "gemini") {
+			geminiTabId = mapped.tabId;
+			if (!queue.running.includes(key)) {
+				if (tabRegistry.ownsTab(key, geminiTabId)) await tabRegistry.hibernate(key);
+				return;
+			}
+		}
 		prepareSilentTab(mapped.tabId, provider, true).catch(() => {});
 		await rememberActiveTab(key, mapped.tabId);
 		await persistAndBroadcast({
@@ -7659,11 +7715,15 @@ async function executeTask(projectId, taskId) {
 			taskId,
 			status: "sending"
 		});
-		await waitForTabReady(mapped.tabId);
+		if (provider === "gemini") await waitForGeminiPage(chrome.tabs, mapped.tabId, {
+			projectId,
+			taskId
+		});
+		else await waitForTabReady(mapped.tabId);
 		await tabRegistry.assertExpected(mapped.tabId, isStudio(provider) ? void 0 : runtimeTask.conversationUrl, provider);
 		await prepareSilentTab(mapped.tabId, provider);
 		const request = await prepareTaskRequest(project, taskId, runtimeTask);
-		if (isStudio(provider) && (!queue.running.includes(key) || !tabRegistry.ownsTab(key, mapped.tabId))) return;
+		if ((isStudio(provider) || provider === "gemini") && (!queue.running.includes(key) || !tabRegistry.ownsTab(key, mapped.tabId))) return;
 		const message = {
 			type: provider === "gemini" ? "EXECUTE_IN_GEMINI" : "EXECUTE_IN_CHATGPT",
 			browserProvider: provider,
@@ -7701,11 +7761,8 @@ async function executeTask(projectId, taskId) {
 		if (!await updateScheduler(async () => {
 			if (!queue.running.includes(key)) return false;
 			const pending = browserTaskMessages.get(key);
-			if (pending && [
-				"jimeng",
-				"gemini",
-				"midjourney"
-			].includes(pending.browserProvider) && tabRegistry.canReloadTab(key, pending.tabId)) await tabRegistry.hibernate(key);
+			if (geminiTabId !== void 0 && tabRegistry.ownsTab(key, geminiTabId)) await tabRegistry.hibernate(key);
+			else if (pending && ["jimeng", "midjourney"].includes(pending.browserProvider) && tabRegistry.canReloadTab(key, pending.tabId)) await tabRegistry.hibernate(key);
 			queue = fail(queue, key, reason);
 			browserTaskMessages.delete(key);
 			await saveBrowserTaskMessages();
@@ -8204,6 +8261,18 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 		recoverMidjourneyImages(raw.projectId, raw.taskId).then(() => sendResponse({ accepted: true }), (error) => sendResponse({
 			accepted: false,
 			error: String(error)
+		}));
+		return true;
+	}
+	if (raw?.type === "REFRESH_GEMINI_VIEW" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
+		schedulerReady.then(async () => {
+			const key = createTaskScopeKey(raw.projectId, raw.taskId);
+			const task = browserTaskMessages.get(key);
+			const owns = () => task && browserTaskMessages.get(key)?.tabId === task.tabId && tabRegistry.ownsTab(key, task.tabId);
+			return refreshGeminiView(chrome.tabs, task, owns);
+		}).then(sendResponse, (error) => sendResponse({
+			refreshed: false,
+			reason: String(error)
 		}));
 		return true;
 	}

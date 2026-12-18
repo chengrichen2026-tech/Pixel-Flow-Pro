@@ -1,6 +1,6 @@
 // @ts-check
 (() => {
-  const GEMINI_ADAPTER_VERSION = 14;
+  const GEMINI_ADAPTER_VERSION = 17;
   const scope = globalThis;
   const sleep = ms => globalThis.__pixelFlowDelay?.(ms) ?? new Promise(resolve => setTimeout(resolve, ms));
   const taskKey = input => `${input.projectId}:${input.taskId}`;
@@ -15,8 +15,13 @@
     }
   }
 
-  const conversationUrl = () => location.href.startsWith("https://gemini.google.com/app") ? location.href : "https://gemini.google.com/app";
+  const conversationUrl = () => location.href.startsWith("https://gemini.google.com/app") ? location.href.replace(/#pixel-flow-gemini$/, "") : "https://gemini.google.com/app";
   const pageMessage = message => chrome.runtime.sendMessage({ ...message, conversationUrl: conversationUrl(), browserProvider: "gemini" });
+
+  async function preparePhase(input, status) {
+    const reply = await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status });
+    if (!reply?.accepted) throw new GeminiAdapterError("submission_stopped", reply?.error || "任务已停止，未发送");
+  }
 
   function editor() {
     return [...document.querySelectorAll('.ql-editor[contenteditable="true"], rich-textarea div[contenteditable="true"][role="textbox"], div[contenteditable="true"][role="textbox"], textarea[aria-label*="Gemini" i]')]
@@ -67,10 +72,12 @@
     const started = Date.now();
     while (Date.now() - started < timeoutMs) {
       const current = editor();
-      if (current) return current;
+      const area = current?.closest(".input-area");
+      if (current && (!area || area.classList.contains("children-ready"))) return current;
       await sleep(250);
     }
-    const signIn = document.querySelector('a[href*="accounts.google.com"], button[aria-label*="Sign in" i]');
+    const signIn = [...document.querySelectorAll('a[href*="accounts.google.com"], button[aria-label]')].some(node =>
+      node.getClientRects().length > 0 && /^(sign in|登录)$/i.test((node.getAttribute("aria-label") || node.textContent || "").trim()));
     throw new GeminiAdapterError(signIn ? "login_required" : "selector_missing", signIn ? "请先登录 Gemini 后重试" : "找不到 Gemini 输入框，请刷新页面后重试");
   }
 
@@ -106,12 +113,16 @@
     })[0];
   }
 
+  function attachmentPreviews(root = composerRoot()) {
+    return [
+      root.querySelectorAll("uploader-file-preview"),
+      root.querySelectorAll('file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment-preview"]'),
+      root.querySelectorAll('button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], button[aria-label*="删除文件"], button[aria-label*="移除文件"]')
+    ].sort((a,b) => b.length - a.length)[0];
+  }
+
   function attachmentPreviewCount(root = composerRoot()) {
-    return Math.max(
-      root.querySelectorAll("uploader-file-preview").length,
-      root.querySelectorAll('file-preview, [data-test-id*="file-preview"], [data-test-id*="attachment-preview"]').length,
-      root.querySelectorAll('button[aria-label*="Remove file" i], button[aria-label*="Remove attachment" i], button[aria-label*="删除文件"], button[aria-label*="移除文件"]').length
-    );
+    return attachmentPreviews(root).length;
   }
 
   function visibleUploadBusy(root = composerRoot()) {
@@ -166,11 +177,31 @@
     return true;
   }
 
+  function refreshBackgroundView() {
+    if (!document.hidden) return false;
+    let refreshed = false;
+    const confirm = () => { refreshed = true; };
+    window.addEventListener("pixel-flow-view-refreshed", confirm);
+    try {
+      window.dispatchEvent(new Event("pixel-flow-refresh-view"));
+      return refreshed;
+    } finally {
+      window.removeEventListener("pixel-flow-view-refreshed", confirm);
+    }
+  }
+
   async function waitForUploadSignal(expectedPreviewCount, timeoutMs) {
     const started = Date.now();
+    let lastWake = started;
     while (Date.now() - started < timeoutMs) {
+      if (Date.now() - lastWake >= 1500) {
+        refreshBackgroundView();
+        lastWake = Date.now();
+      }
       const root = composerRoot();
       if (attachmentPreviewCount(root) >= expectedPreviewCount || visibleUploadBusy(root)) return true;
+      // Gemini can announce the first upload before mounting its chip.
+      if (expectedPreviewCount === 1 && root.querySelector?.(".with-file-preview")) return true;
       await sleep(100);
     }
     return false;
@@ -178,7 +209,7 @@
 
   async function uploadImages(input, images) {
     if (!images?.length) return;
-    await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "uploading" });
+    await preparePhase(input, "uploading");
     const previewsBefore = attachmentPreviewCount();
     if (previewsBefore > 0) throw new GeminiAdapterError("upload_failed", "Gemini 输入区已有附件，已停止发送以避免混入上一次参考图");
     for (const [index, image] of images.entries()) {
@@ -204,13 +235,18 @@
       }
       if (!startedUpload) throw new GeminiAdapterError("upload_failed", `Gemini 第 ${index + 1} 张参考图上传未启动，请刷新 Gemini 页面后重试`);
       const started = Date.now();
+      let ready = false, stable = false;
       while (Date.now() - started < 60_000) {
         const root = composerRoot();
-        if (!visibleUploadBusy(root) && attachmentPreviewCount(root) >= expectedPreviewCount) break;
+        const count = attachmentPreviewCount(root);
+        if (count > expectedPreviewCount) throw new GeminiAdapterError("upload_failed", "Gemini 检测到多余附件，已停止上传");
+        const complete = !visibleUploadBusy(root) && count === expectedPreviewCount;
+        if (complete && ready) { stable = true; break; }
+        ready = complete;
         await sleep(500);
       }
       const root = composerRoot();
-      if (visibleUploadBusy(root) || attachmentPreviewCount(root) < expectedPreviewCount) {
+      if (!stable || visibleUploadBusy(root) || attachmentPreviewCount(root) !== expectedPreviewCount) {
         throw new GeminiAdapterError("upload_failed", `Gemini 第 ${index + 1} 张参考图上传超时`);
       }
     }
@@ -254,14 +290,45 @@
     throw new GeminiAdapterError("prompt_input_failed", "Gemini 没有写入提示词，请刷新页面后重试");
   }
 
-  async function waitForSendButton(target, prompt, timeoutMs = 5_000) {
-    const started = Date.now();
-    while (Date.now() - started < timeoutMs) {
-      const button = sendButton();
-      if (promptMatches(target, prompt) && button && !button.disabled && button.getAttribute("aria-disabled") !== "true") return button;
-      await sleep(100);
+  const address = () => location.href.split(/[?#]/)[0].replace(/\/$/, "");
+  const home = "https://gemini.google.com/app";
+  const userTurns = () => [...document.querySelectorAll("user-query, [data-test-id='user-query']")];
+
+  function assertConversation(url) {
+    if (address() !== url) throw new GeminiAdapterError("conversation_changed", "Gemini 对话已切换，已停止发送");
+  }
+
+  function readyButton(target, prompt, previews) {
+    const button = sendButton();
+    const current = attachmentPreviews();
+    if (target && editor() === target && promptMatches(target, prompt) && button &&
+        button.isConnected && !button.disabled && button.getAttribute("aria-disabled") !== "true" &&
+        !stopButton()?.getClientRects().length && !visibleUploadBusy() &&
+        current.length === previews.length && previews.every((node,i) => node === current[i])) return button;
+  }
+
+  async function prepareDraft(prompt, count, url) {
+    const until = Date.now() + 20_000;
+    let target;
+    while (Date.now() < until) {
+      assertConversation(url);
+      const live = editor();
+      if (live && live !== target) {
+        target = live;
+        if (promptText(target).trim() && !promptMatches(target, prompt)) {
+          throw new GeminiAdapterError("prompt_input_failed", "Gemini 输入框已有其他内容，已保留草稿");
+        }
+        if (!promptMatches(target, prompt)) await setPrompt(target, prompt);
+      }
+      const previews = [...attachmentPreviews()];
+      if (previews.length === count && readyButton(target, prompt, previews)) {
+        await sleep(document.hidden ? 600 : 200);
+        assertConversation(url);
+        if (readyButton(target, prompt, previews)) return { target, prompt, previews, url };
+      }
+      await sleep(150);
     }
-    throw new GeminiAdapterError("selector_missing", "Gemini 没有识别已输入的提示词，请刷新标签页后重试");
+    throw new GeminiAdapterError("selector_missing", "Gemini 提示词、附件或发送按钮未就绪，未发送");
   }
 
   async function readGeminiImage(image) {
@@ -329,54 +396,91 @@
     throw new GeminiAdapterError("timeout", "等待 Gemini 生图结果超时");
   }
 
-  async function waitForAcknowledgement(count,initialUrl,timeout=90000) {
-    const until=Date.now()+timeout;
-    while(Date.now()<until) {
-      const address=conversationUrl().split(/[?#]/)[0];
-      if(responseBlocks().length>count || (address!==initialUrl && /^https:\/\/gemini\.google\.com\/app\/[\w-]+$/.test(address))) return;
+  async function dispatchDraft(input, draft, previousResponseCount) {
+    const { target, prompt, previews, url } = draft;
+    const previousUsers = userTurns().length;
+    const control = () => readyButton(target, prompt, previews);
+    function accepted() {
+      const current = address();
+      const newChat = url === home && /^https:\/\/gemini\.google\.com\/app\/[\w-]+$/.test(current);
+      if (!newChat) assertConversation(url);
+      const users = userTurns();
+      if (users.length > previousUsers) {
+        const last = users.at(-1);
+        const query = /** @type {HTMLElement | undefined} */ (last?.querySelector(".query-text") || last);
+        const text = normalizePromptText(query?.innerText || query?.textContent).replace(/\s+/g, " ");
+        if (text && normalizePromptText(prompt) && !text.includes(normalizePromptText(prompt).replace(/\s+/g, " "))) {
+          throw new GeminiAdapterError("conversation_changed", "Gemini 新消息与任务不符，已停止发送");
+        }
+        if (text) return true;
+      }
+      return newChat || responseBlocks().length > previousResponseCount;
+    }
+
+    assertConversation(url);
+    const button = control();
+    if (!button || responseBlocks().length !== previousResponseCount) {
+      throw new GeminiAdapterError("send_unconfirmed", "Gemini 页面或草稿已变化，未发送");
+    }
+    // Gemini's rich editor handles Enter separately from the toolbar.
+    target.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true
+    }));
+    const started = Date.now();
+    let retryAllowed = Boolean(prompt.trim());
+    let manual = false;
+    while (Date.now() - started < 630_000) {
+      if (accepted()) {
+        // A user turn often appears before the router assigns the conversation ID.
+        // This is an observation-only phase. Never return to the retry branch.
+        const deadline = Date.now() + 5000;
+        while (address() === home && Date.now() < deadline) await waitForChange();
+        return;
+      }
+      const elapsed = Date.now() - started;
+      if (retryAllowed) {
+        // Once the draft disappears or the control becomes busy, never replay it.
+        // A hidden page can keep a submitted draft on screen until it repaints.
+        if (document.hidden || control() !== button || userTurns().length !== previousUsers ||
+            responseBlocks().length !== previousResponseCount) retryAllowed = false;
+        else if (elapsed >= 15_000 && elapsed < 30_000) {
+          retryAllowed = false;
+          button.click();
+        }
+      }
+      if (!manual && elapsed >= 30_000) {
+        manual = true;
+        await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId,
+          status: "manual_action", detail: "后台未确认发送。可打开真实对话查看，确认未发送前请勿重试。" });
+      }
       await waitForChange();
     }
-    throw new GeminiAdapterError("send_unconfirmed","Gemini 未确认接收提示词，已停止自动发送，请检查网页记录");
+    throw new GeminiAdapterError("manual_action_timeout", "Gemini 仍未确认接收，请检查网页记录");
   }
+
   async function submitTask(input) {
     const key = taskKey(input);
     if (activeTasks.has(key)) return { accepted: true, duplicate: true };
     activeTasks.add(key);
     try {
       await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "waiting_page" });
+      // The first editor may be replaced while Gemini hydrates the upload controls.
       await waitForEditor();
-      const previousResponseCount = responseBlocks().length;
-      const previousImages = responseBlocks().flatMap(block=>generatedImages(block).map(image=>image.currentSrc||image.src));
-      input.previousImages = previousImages;
-      await uploadImages(input, input.images || []);
-      await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "sending" });
-      const promptEditor = await waitForEditor();
+      const url = input.expectedConversationUrl?.split(/[?#]/)[0].replace(/\/$/, "") || home;
+      assertConversation(url);
       const prompt = input.prompt || "";
-      await setPrompt(promptEditor, prompt);
-      let target = promptEditor;
-      if (editor() !== promptEditor) {
-        target = await waitForEditor();
-        if (!promptMatches(target,prompt)) await setPrompt(target,prompt);
-      }
-      // A text-only prompt can be filled before the initial composer is replaced.
-      // Wait for the final enabled control and re-check the text before a single dispatch.
-      await waitForSendButton(target, prompt);
-      await sleep(600);
-      const settled=await waitForEditor(5000);
-      if (settled!==target) {
-        if (promptText(settled).trim() && !promptMatches(settled,prompt)) throw Error("Gemini 编辑器内容已变化，未发送");
-        if (!promptMatches(settled,prompt)) await setPrompt(settled,prompt);
-        target=settled;
-      }
-      const button = await waitForSendButton(target, prompt);
-      if (!button.isConnected || !target.isConnected || visibleUploadBusy(composerRoot()) ||
-          attachmentPreviewCount() !== (input.images?.length || 0)) {
-        throw new GeminiAdapterError("upload_failed","Gemini 输入栏或参考图数量变化，未发送");
-      }
-      const initialUrl=conversationUrl().split(/[?#]/)[0];
-      button.focus({preventScroll:true});
-      button.click();
-      await waitForAcknowledgement(previousResponseCount,initialUrl);
+      const images = input.images || [];
+      if (!prompt.trim() && !images.length) throw new GeminiAdapterError("empty_task", "没有可发送的内容");
+      await uploadImages(input, images);
+      assertConversation(url);
+      await preparePhase(input, "sending");
+      refreshBackgroundView();
+      const draft = await prepareDraft(prompt, images.length, url);
+      const blocks = responseBlocks();
+      const previousResponseCount = blocks.length;
+      const previousImages = blocks.flatMap(block => generatedImages(block).map(image => image.currentSrc || image.src));
+      input.previousImages = previousImages;
+      await dispatchDraft(input, draft, previousResponseCount);
       await pageMessage({ type: "TASK_STATUS", projectId: input.projectId, taskId: input.taskId, status: "generating", detail:"Gemini 已接收提示词，等待生成", previousResponseCount, previousImages });
       const result = await waitForResult(input, previousResponseCount);
       await pageMessage({ type: "TASK_RESULT", projectId: input.projectId, taskId: input.taskId, ...result });
@@ -417,6 +521,13 @@
   const previous = scope.__pixelFlowGeminiMessageListener;
   if (previous) chrome.runtime.onMessage.removeListener(previous);
   const listener = (message, _sender, sendResponse) => {
+    if (message?.type === "REFRESH_GEMINI_RENDER") {
+      const active = activeTasks.has(taskKey(message));
+      const refreshed = active && refreshBackgroundView();
+      sendResponse({ refreshed, hidden: document.hidden, adapterVersion: GEMINI_ADAPTER_VERSION,
+        reason: refreshed ? undefined : active ? "renderer_inactive" : "task_inactive" });
+      return false;
+    }
     if (message?.type === "CHECK_GEMINI_ADAPTER") {
       sendResponse({ adapterVersion: GEMINI_ADAPTER_VERSION, submitActive: activeTasks.has(taskKey(message)), downloading:downloading.has(taskKey(message)), url: conversationUrl() });
       return false;

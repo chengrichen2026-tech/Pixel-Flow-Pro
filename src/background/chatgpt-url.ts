@@ -108,5 +108,5 @@ export function resolveBrowserTaskConversationUrl(
   if (message.type === "TASK_ERROR" && message.reason === "conversation_unavailable") return undefined;
   return concreteGeminiConversationUrl(message.conversationUrl)
     ?? concreteGeminiConversationUrl(senderUrl)
-    ?? (senderUrl?.startsWith("https://gemini.google.com/app") ? senderUrl : message.conversationUrl);
+    ?? (senderUrl?.startsWith("https://gemini.google.com/app") ? senderUrl : message.conversationUrl)?.replace(/#pixel-flow-gemini$/, "");
 }

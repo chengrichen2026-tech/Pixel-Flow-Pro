@@ -14,7 +14,7 @@ import {probeMidjourneyOriginals} from "../src/background/studio-bridge.ts";
 import {canRestartMjComposer,acceptsMjEvent,pinnedMjJob} from "../src/background/studio-bridge.ts";
 import {studioHasOwnRecord,studioClaimConflict} from "../src/background/studio-bridge.ts";
 test("Only the tagged hidden Jimeng workspace measures in-view lazy results and stops on show",()=>{
- const src=readFileSync(new URL("../src/adapters/jimeng-render.js",import.meta.url),"utf8");
+ const src=readFileSync(new URL("../src/adapters/web-task-render.js",import.meta.url),"utf8");
  class Native{observe(){} disconnect(){} unobserve(){}}
  class DOMRect{constructor(x,y,width,height){Object.assign(this,{left:x,top:y,width,height,right:x+width,bottom:y+height})}}
  const window=new EventTarget(),document=new EventTarget();
@@ -43,7 +43,7 @@ test("Only the tagged hidden Jimeng workspace measures in-view lazy results and 
  assert.equal(window.IntersectionObserver,Native);
 });
 test("Jimeng starts its initial layout before idle and restores native rendering on activation",()=>{
- const src=readFileSync(new URL("../src/adapters/jimeng-render.js",import.meta.url),"utf8");
+ const src=readFileSync(new URL("../src/adapters/web-task-render.js",import.meta.url),"utf8");
  class Native {observe(){} unobserve(){} disconnect(){}}
  class Doc extends EventTarget{get hidden(){return true} get visibilityState(){return "hidden"}}
  const document=new Doc(),window=new EventTarget();
@@ -90,7 +90,7 @@ test("Only the registered top-level tab on its provider can request a bounded wo
  assert.equal(validSilentWait(650,sender),false);
  assert.equal(validSilentWait(650,sender,{...task,browserProvider:"chatgpt"}),false);
 });
-test("All Web-img providers create an inactive tab without a window or focus change",async()=>{
+test("Standard Web-img tabs remain inactive without creating a new window",async()=>{
  const prior=globalThis.chrome;
  const opens=[];
  const tabs={create:async options=>{opens.push(options);return {id:7}}};
@@ -123,16 +123,6 @@ test("Silent frame fallback drains once, respects cancellation and restores nati
  assert.equal(window.requestAnimationFrame,native);
  frames.get(id)(100);
  assert.equal(calls,2);
-});
-test("Gemini waits for an actual response or new conversation, never clicks twice",async()=>{
- const src=readFileSync(new URL("../src/adapters/gemini-content-script.js",import.meta.url),"utf8");
- const home="https://gemini.google.com/app";
- let url=home,loops=0;
- const check=vm.runInNewContext("("+src.slice(src.indexOf("async function waitForAcknowledgement"),src.indexOf("async function submitTask"))+")",{
-  responseBlocks:()=>[],conversationUrl:()=>url,waitForChange:async()=>{loops++;url=home+"/new"},GeminiAdapterError:Error});
- await check(0,home);
- assert.equal(loops,1);
- await assert.rejects(check(0,home,0),/send_unconfirmed/);
 });
 test("Jimeng transient editor routes never authorize a different origin or workspace",()=>{
  const host="https://jimeng.jianying.com/ai-tool/";
@@ -708,4 +698,73 @@ test("Midjourney matching ignores old jobs and preserves image ordering",()=>{
 test("Jimeng never delivers a marked preview when the official file is unavailable",async()=>{
  const {jimengDetail}=adapter(true);
  await assert.rejects(jimengDetail(null,"preview"),/生成图/);
+});
+
+test("Gemini launches local and team tasks in inactive tagged tabs and leaves personal tabs alone", async () => {
+  const opened = [], removed = [], grouped = [];
+  const tabs = {
+    create: async options => { opened.push(options); return { id: 100 + opened.length, url: options.url }; },
+    remove: async id => removed.push(id),
+    update: async (id, opts) => assert.deepEqual(opts, {autoDiscardable:false})
+  };
+  const registry = new TabRegistry(tabs, {group: async id => grouped.push(id)});
+  registry.map("local", 9, undefined, "gemini");
+  const url = "https://gemini.google.com/app/abc";
+  const first = await registry.launch("local", url, "gemini");
+  const second = await registry.launch("team", undefined, "gemini");
+  assert.deepEqual(opened, [
+    { url: url+"#pixel-flow-gemini", active:false },
+    { url: "https://gemini.google.com/app#pixel-flow-gemini", active:false }
+  ]);
+  assert.equal(first.conversationUrl, url);
+  assert.equal(second.conversationUrl, "https://gemini.google.com/app");
+  assert.deepEqual(grouped,[101,102]);
+  await registry.hibernate("local");
+  await registry.close("team");
+  assert.deepEqual(removed,[101,102]);
+  const source = readFileSync(new URL("../src/background/tab-registry.ts",import.meta.url),"utf8");
+  assert.doesNotMatch(source,/windows\.(create|update)|focused:\s*true/);
+});
+
+test("Gemini renderer runs only on its tagged hidden app route and stops when shown or switched", async () => {
+  const manifest = JSON.parse(readFileSync(new URL("../public/manifest.json", import.meta.url),"utf8"));
+  const entry = manifest.content_scripts.find(s => s.js.includes("webTaskRender.js"));
+  assert.equal(entry.world, "MAIN");
+  assert.equal(entry.run_at, "document_start");
+  assert.ok(entry.matches.includes("https://gemini.google.com/app*"));
+  const src = readFileSync(new URL("../src/adapters/web-task-render.js",import.meta.url),"utf8");
+  const home = "https://gemini.google.com/app", tag = "#pixel-flow-gemini";
+  class Native { observe(){} disconnect(){} unobserve(){} }
+  function page(url, hidden=true, subframe=false) {
+    const location=new URL(url);
+    class Doc extends EventTarget { get hidden(){return hidden} get visibilityState(){return hidden?"hidden":"visible"} }
+    const document=new Doc(),window=new EventTarget();
+    let tick,acks=0,draws=0;
+    const raf=()=>1;
+    Object.assign(window,{top:subframe?{}:window,IntersectionObserver:Native,requestAnimationFrame:raf,cancelAnimationFrame(){}});
+    window.addEventListener("pixel-flow-view-refreshed",()=>acks++);
+    vm.runInNewContext(src,{document,window,location,URL,Event,DOMRect:class{},performance,setInterval:fn=>{tick=fn;return 1},clearInterval});
+    return {window,document,location,raf,draws:()=>draws,refresh(){window.requestAnimationFrame(()=>draws++);window.dispatchEvent(new Event("pixel-flow-refresh-view"));return acks},tick};
+  }
+  for (const args of [[home],[home+"/abc"],[home+tag,false],[home+tag,true,true],[home+"s"+tag],["https://example.com/app"+tag]]) {
+    const p=page(...args);
+    assert.equal(p.tick,undefined);
+    assert.equal(p.window.requestAnimationFrame,p.raf);
+    assert.equal(p.refresh(),0);
+  }
+  const p=page(home+tag);
+  assert.equal(p.document.hidden,false);
+  assert.equal(p.refresh(),1);
+  assert.equal(p.draws(),1);
+  p.location.href=home+"/abc";
+  assert.equal(p.refresh(),2);
+  p.location.href=home+"/other";
+  assert.equal(p.refresh(),2);
+  assert.equal(p.document.hidden,true);
+  assert.equal(p.window.requestAnimationFrame,p.raf);
+  const continued=page(home+"/abc"+tag);
+  continued.document.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(continued.refresh(),0);
+  assert.equal(continued.window.IntersectionObserver,Native);
+  assert.equal(continued.document.visibilityState,"hidden");
 });

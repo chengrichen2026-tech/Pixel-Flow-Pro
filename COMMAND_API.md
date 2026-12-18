@@ -112,4 +112,6 @@ webimg.status 返回扩展后台版本、当前画布是否为活动标签页（
 
 webimg.status 的 canvasActive 说明画布标签在本窗口内是否选中，canvasWindowSelected 说明画布窗口是否为最近获得焦点的 Chrome 窗口。webTaskActivations 为本次后台进程启动以来受管任务标签页被选中的次数，重启后清零。webProgress 返回运行中的网页任务阶段、发现记录与否、刷新次数和取图状态。
 
+Gemini 正在运行时，可对当前画布的任务发送单条命令 `{"op":"webimg.refresh","taskId":"task-…"}`。该命令只请求一次后台渲染检查，不切标签、不重载、也不发送提示词；`refreshed: true` 仅表示任务页确认了这一轮检查，不代表生成已完成。前台标签、非本任务标签或已经结束的任务不会被刷新。
+
 本地即梦和 Midjourney 支持同平台并行。webProgress 中的 recordFound 表示已认领网页记录。Midjourney 的 mjStage、composerRestarts、originalChecks 分别表示准备或观察阶段、编辑器恢复次数和原图检查次数。完成后请同时核对 run.list、输出边及图片资产。

@@ -1,14 +1,19 @@
 // @ts-check
-// Only extension-created Studio tabs carry these local fragments. The page
+// Only dedicated Web-img task tabs carry these local fragments. The page
 // registers its composer and lazy image observers before document_idle.
 (() => {
   const workspace=new URL(location.href).searchParams.get("workspace");
   const jm=location.origin==="https://jimeng.jianying.com" && /^\/ai-tool\/(generate|home)\/?$/.test(location.pathname);
   const mj=location.origin==="https://www.midjourney.com" && location.pathname==="/imagine";
+  const geminiPath = () => location.origin === "https://gemini.google.com" && /^\/app(?:\/[\w-]+)?\/?$/.test(location.pathname);
+  const gemini = location.hash === "#pixel-flow-gemini" && geminiPath();
   const creating=location.hash==="#pixel-flow-create" && (mj || (jm && !workspace && location.pathname==="/ai-tool/home"));
   const reading=jm && workspace && /^\d+$/.test(workspace) && location.hash==="#pixel-flow-result-"+workspace;
-  if ((!creating && !reading) || !document.hidden || window.top!==window) return;
+  if ((!creating && !reading && !gemini) || !document.hidden || window.top!==window) return;
   let boundWorkspace=workspace;
+  const chat = () => location.pathname.replace(/\/$/, "");
+  let boundChat = gemini && chat() !== "/app" ? chat() : "";
+  const renderKey = gemini ? "gemini" : "jimeng";
   const Native=window.IntersectionObserver;
   if (!Native) return;
   const pending=new Map();
@@ -18,7 +23,7 @@
   const nativeFrame=window.requestAnimationFrame, nativeCancel=window.cancelAnimationFrame;
   const hidden=Object.getOwnPropertyDescriptor(typeof Document==="undefined"?Object.getPrototypeOf(document):Document.prototype,"hidden")?.get;
   let stopped=false;
-  // Only in this dedicated readback page. The page schedules its first layout
+  // Only in this dedicated task page. The page schedules its first layout
   // before document_idle. Keep native callbacks as the fallback on activation.
   function frame(fn) {
     const id=nativeFrame.call(window,ts=>{frames.delete(id);fn(ts)});
@@ -73,7 +78,7 @@
     if(window.requestAnimationFrame===frame) window.requestAnimationFrame=nativeFrame;
     if(window.cancelAnimationFrame===cancel) window.cancelAnimationFrame=nativeCancel;
     if(ResultResize && window.ResizeObserver===ResultResize) window.ResizeObserver=Resize;
-    if(Reflect.get(window,"__pixelFlowFrames")==="jimeng") Reflect.deleteProperty(window,"__pixelFlowFrames");
+    if(Reflect.get(window,"__pixelFlowFrames")===renderKey) Reflect.deleteProperty(window,"__pixelFlowFrames");
     if (renderView) {
       Reflect.deleteProperty(document,"visibilityState");
       Reflect.deleteProperty(document,"hidden");
@@ -83,16 +88,26 @@
     if (window.IntersectionObserver===ResultObserver) window.IntersectionObserver=Native;
     pending.clear();
     window.removeEventListener("pixel-flow-frame",measure);
+    if (gemini) window.removeEventListener("pixel-flow-refresh-view",refreshView);
     window.removeEventListener("pagehide",restore);
     document.removeEventListener("visibilitychange",restore);
   }
+  // Acknowledge a render pass, never a send or an image result.
+  function refreshView() {
+    measure();
+    if (!stopped) window.dispatchEvent(new Event("pixel-flow-view-refreshed"));
+  }
   function measure() {
     if(stopped) return;
-    const current=new URL(location.href).searchParams.get("workspace");
+    if (gemini) {
+      if (!geminiPath() || (boundChat && boundChat !== chat())) return restore();
+      if (!boundChat && chat() !== "/app") boundChat = chat();
+    }
+    const current=jm ? new URL(location.href).searchParams.get("workspace") : null;
     if (creating && jm && !boundWorkspace && current && /^\d+$/.test(current)) boundWorkspace=current;
     if (!(hidden ? hidden.call(document) : document.hidden) || (jm && current!==boundWorkspace) ||
         (mj && location.pathname!=="/imagine") || (jm && !/^\/ai-tool\/(generate|home)\/?$/.test(location.pathname)) ||
-        Date.now()-started>(creating?150000:90000)) return restore();
+        Date.now()-started>(gemini ? 12*60_000 : creating ? 150000 : 90000)) return restore();
     const now=performance.now();
     for(const id of [...frames.keys()]) {
       const fn=frames.get(id);
@@ -118,7 +133,7 @@
       const entries=[];
       const root=observer.root?.getBoundingClientRect?.()||viewport;
       for(const target of targets) {
-        if (!target.isConnected || !(mj || target.closest('[data-generated-record-key], [role="dialog"]') ||
+        if (!target.isConnected || !(mj || (gemini && target.closest('input-area-v2, fieldset, user-query, model-response, message-content, .input-area, .generated-image')) || target.closest('[data-generated-record-key], [role="dialog"]') ||
              target.querySelector?.('[data-generated-record-key], [role="dialog"]'))) continue;
         const rect=target.getBoundingClientRect();
         const x=Math.max(0,root.left,rect.left),y=Math.max(0,root.top,rect.top);
@@ -146,7 +161,7 @@
     });
   }
   if(typeof nativeFrame==="function" && typeof nativeCancel==="function") {
-    Reflect.set(window,"__pixelFlowFrames","jimeng");
+    Reflect.set(window,"__pixelFlowFrames",renderKey);
     window.requestAnimationFrame=frame;
     window.cancelAnimationFrame=cancel;
   }
@@ -154,6 +169,7 @@
   window.IntersectionObserver=ResultObserver;
   const timer=setInterval(measure,160);
   window.addEventListener("pixel-flow-frame",measure);
+  if (gemini) window.addEventListener("pixel-flow-refresh-view",refreshView);
   window.addEventListener("pagehide",restore);
   document.addEventListener("visibilitychange",restore);
 })();

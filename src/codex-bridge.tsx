@@ -115,6 +115,11 @@ async function executeOne(command:Record<string,unknown>):Promise<Record<string,
     if(!result?.accepted)throw new Error(result?.error||"无法恢复 Midjourney 图片");
     return result;
   }
+  if(op==="webimg.refresh") {
+    const taskId = String(command.taskId || "");
+    if (!taskId || !store.project) throw new Error("webimg.refresh 需要当前画布的 taskId");
+    return chrome.runtime.sendMessage({type:"REFRESH_GEMINI_VIEW", projectId:store.project.id, taskId});
+  }
   if(op==="webimg.status")return chrome.runtime.sendMessage({type:"WEB_IMG_STATUS"})
   if(op==="run.list"){const projectId=String(command.projectId||store.project?.id||""),taskId=String(command.taskId||"");const runs=(await db.runs.toArray()).filter(run=>run.projectId===projectId&&(!taskId||run.taskId===taskId)&&run.schemaVersion===2).sort((left,right)=>(left.startedAt||0)-(right.startedAt||0));return{projectId,taskId:taskId||undefined,runs}}
   if(op==="run.delete"){const requested=[...new Set((Array.isArray(command.runIds)?command.runIds:[]).map(String).filter(Boolean))];if(!requested.length)throw new Error("runIds is required");const existing=await db.runs.bulkGet(requested),deletable=requested.filter((_,index)=>existing[index]?.schemaVersion===2),missing=requested.filter((_,index)=>!existing[index]);await db.runs.bulkDelete(deletable);return{requestedRunIds:requested,deletedRunIds:deletable,missingRunIds:missing}}

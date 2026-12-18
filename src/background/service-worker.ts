@@ -34,7 +34,7 @@ import { canRestartMjComposer, acceptsMjEvent, pinnedMjJob, studioHasOwnRecord, 
 import { readJimengOriginal } from "./jimeng-original";
 import { isStudio } from "./chatgpt-url";
 import { asWebProvider, webProviders } from "../domain/generation-ui";
-import { geminiNeedsRefresh, probeGeminiAdapter, sendWithCurrentGeminiAdapter } from "./gemini-adapter-bridge";
+import { refreshGeminiView, waitForGeminiPage, geminiNeedsRefresh, probeGeminiAdapter, sendWithCurrentGeminiAdapter } from "./gemini-adapter-bridge";
 import { TaskTabGrouper } from "./task-tab-grouper";
 import { ConversationUnavailableError, TabRegistry, createWebTaskTab } from "./tab-registry";
 import { prepareSilentTab, validSilentWait } from "./silent-web";
@@ -616,9 +616,9 @@ async function reconcileBrowserTaskResults() {
         const tab=await chrome.tabs.get(message.tabId);
         const age=Date.now()-message.startedAt;
         if (browserTaskMessages.get(key)!==message || collectingWebImages.has(key)) continue;
-        if (age>20*60_000 || (message.phase!=="submitted" && age>240_000)) {
+        if (age>20*60_000 || (message.phase!=="submitted" && age>(message.phase==="manual_action" ? 15*60_000 : 240_000))) {
           await handlePageTaskMessage({...message,type:"TASK_ERROR",reason:"timeout",recovery:true,
-            detail:"Gemini 网页未返回确认或结果，请检查网页记录，未自动重发"},tab);
+            detail:"Gemini 网页未返回确认或结果，请检查网页记录，后台不会重新提交"},tab);
           continue;
         }
         if (message.phase!=="submitted" || tab.status!=="complete") continue;
@@ -1061,10 +1061,17 @@ async function startActiveTeamWebJob(active) {
   lastBrowserLaunchAt = Date.now();
   const images = await downloadTeamWebInputs(active.job);
   const provider = asWebProvider(active.job.webProvider);
-  const mapped = isStudio(provider) ? await tabRegistry.fresh(key, provider) : await tabRegistry.ensure(key, active.conversationUrl, provider);
+  const mapped = await tabRegistry.launch(key, active.conversationUrl, provider);
+  if (provider === "gemini" && activeTeamWebJobs.get(active.job.id) !== active) {
+    if (tabRegistry.ownsTab(key, mapped.tabId)) await tabRegistry.hibernate(key);
+    return;
+  }
   void prepareSilentTab(mapped.tabId,provider,true).catch(()=>{});
   await rememberActiveTab(key, mapped.tabId);
-  await waitForTabReady(mapped.tabId);
+  if (provider === "gemini") {
+    await waitForGeminiPage(chrome.tabs, mapped.tabId, { projectId: TEAM_WEB_PROJECT_ID, taskId: active.job.id });
+    if (activeTeamWebJobs.get(active.job.id) !== active || !tabRegistry.ownsTab(key, mapped.tabId)) return;
+  } else await waitForTabReady(mapped.tabId);
   await prepareSilentTab(mapped.tabId,provider);
   const message = {
     type: "EXECUTE_IN_CHATGPT",
@@ -1471,6 +1478,7 @@ async function recoverMidjourneyImages(projectId,taskId) {
   });
 }
 async function executeTask(projectId, taskId) {
+  let geminiTabId;
   const key = createTaskScopeKey(projectId, taskId);
   try {
     const project = await projectRepository.loadProject(projectId);
@@ -1494,15 +1502,23 @@ async function executeTask(projectId, taskId) {
       await persistAndBroadcast({ type: "TASK_STATUS", projectId, taskId, status: "queued", detail: void 0, clearApiJobId: true });
     }
     const provider = localWebProvider(runtimeTask.generationMode);
-    const mapped = isStudio(provider) ? await tabRegistry.fresh(key, provider) : await tabRegistry.ensure(key, runtimeTask.conversationUrl, provider);
+    const mapped = await tabRegistry.launch(key, runtimeTask.conversationUrl, provider);
+    if (provider === "gemini") {
+      geminiTabId = mapped.tabId;
+      if (!queue.running.includes(key)) {
+        if (tabRegistry.ownsTab(key, geminiTabId)) await tabRegistry.hibernate(key);
+        return;
+      }
+    }
     void prepareSilentTab(mapped.tabId,provider,true).catch(()=>{});
     await rememberActiveTab(key, mapped.tabId);
     await persistAndBroadcast({ type: "TASK_STATUS", projectId, taskId, status: "sending" });
-    await waitForTabReady(mapped.tabId);
+    if (provider === "gemini") await waitForGeminiPage(chrome.tabs, mapped.tabId, { projectId, taskId });
+    else await waitForTabReady(mapped.tabId);
     await tabRegistry.assertExpected(mapped.tabId, isStudio(provider) ? undefined : runtimeTask.conversationUrl, provider);
     await prepareSilentTab(mapped.tabId,provider);
     const request = await prepareTaskRequest(project, taskId, runtimeTask);
-    if (isStudio(provider) && (!queue.running.includes(key) || !tabRegistry.ownsTab(key,mapped.tabId))) return;
+    if ((isStudio(provider) || provider === "gemini") && (!queue.running.includes(key) || !tabRegistry.ownsTab(key,mapped.tabId))) return;
     const message = {
       type: provider === "gemini" ? "EXECUTE_IN_GEMINI" : "EXECUTE_IN_CHATGPT",
       browserProvider: provider,
@@ -1550,7 +1566,8 @@ async function executeTask(projectId, taskId) {
     const handled = await updateScheduler(async () => {
       if (!queue.running.includes(key)) return false;
       const pending=browserTaskMessages.get(key);
-      if (pending && ["jimeng","gemini","midjourney"].includes(pending.browserProvider) && tabRegistry.canReloadTab(key,pending.tabId)) await tabRegistry.hibernate(key);
+      if (geminiTabId !== undefined && tabRegistry.ownsTab(key, geminiTabId)) await tabRegistry.hibernate(key);
+      else if (pending && ["jimeng","midjourney"].includes(pending.browserProvider) && tabRegistry.canReloadTab(key,pending.tabId)) await tabRegistry.hibernate(key);
       queue = fail(queue, key, reason);
       browserTaskMessages.delete(key);
       await saveBrowserTaskMessages();
@@ -2013,6 +2030,15 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
   if (raw?.type === "RECOVER_MJ_IMAGES" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
     void recoverMidjourneyImages(raw.projectId,raw.taskId).then(
       () => sendResponse({accepted:true}), error=>sendResponse({accepted:false,error:String(error)}));
+    return true;
+  }
+  if (raw?.type === "REFRESH_GEMINI_VIEW" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
+    void schedulerReady.then(async () => {
+      const key = createTaskScopeKey(raw.projectId, raw.taskId);
+      const task = browserTaskMessages.get(key);
+      const owns = () => task && browserTaskMessages.get(key)?.tabId === task.tabId && tabRegistry.ownsTab(key, task.tabId);
+      return refreshGeminiView(chrome.tabs, task, owns);
+    }).then(sendResponse, error => sendResponse({ refreshed: false, reason: String(error) }));
     return true;
   }
   if (raw?.type === "WEB_IMG_STATUS" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
