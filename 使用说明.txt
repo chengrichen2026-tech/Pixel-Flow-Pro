@@ -1,5 +1,5 @@
-Pixel Flow v0.3.25｜使用说明
-文档更新：2026-12-15
+Pixel Flow v0.3.26｜使用说明
+文档更新：2026-12-18
 适用：Chrome / Edge，macOS / Windows
 
 1. 工具结构与能力

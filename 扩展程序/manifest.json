@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Pixel Flow｜像素流",
   "description": "AI 创意任务画布：支持 ChatGPT Web、Gemini Web、即梦、Midjourney、API Key、Team Cloud 与 Team Web 生图。",
-  "version": "0.3.25",
+  "version": "0.3.26",
   "permissions": ["storage", "tabs", "tabGroups", "notifications", "downloads", "clipboardWrite", "scripting", "alarms"],
   "host_permissions": ["https://jimeng.jianying.com/*", "https://www.midjourney.com/*", "https://cdn.midjourney.com/*", "https://*.byteimg.com/*", "https://chatgpt.com/*", "https://gemini.google.com/*", "https://*.googleusercontent.com/*", "https://*.oaiusercontent.com/*", "https://aihub.rbmanon.cn/*", "https://*.feishuapp.com/*", "http://127.0.0.1:43129/*", "http://127.0.0.1:43128/*", "ws://127.0.0.1:43128/*"],
   "optional_host_permissions": ["https://*/*"],
