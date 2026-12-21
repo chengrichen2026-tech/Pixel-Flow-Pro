@@ -1,6 +1,6 @@
 // @ts-check
 (() => {
-  const GEMINI_ADAPTER_VERSION = 17;
+  const GEMINI_ADAPTER_VERSION = 19;
   const scope = globalThis;
   const sleep = ms => globalThis.__pixelFlowDelay?.(ms) ?? new Promise(resolve => setTimeout(resolve, ms));
   const taskKey = input => `${input.projectId}:${input.taskId}`;
@@ -193,21 +193,27 @@
   async function waitForUploadSignal(expectedPreviewCount, timeoutMs) {
     const started = Date.now();
     let lastWake = started;
-    while (Date.now() - started < timeoutMs) {
+    let idleSince = started;
+    while (true) {
       if (Date.now() - lastWake >= 1500) {
         refreshBackgroundView();
         lastWake = Date.now();
       }
       const root = composerRoot();
-      if (attachmentPreviewCount(root) >= expectedPreviewCount || visibleUploadBusy(root)) return true;
-      // Gemini can announce the first upload before mounting its chip.
-      if (expectedPreviewCount === 1 && root.querySelector?.(".with-file-preview")) return true;
+      if (attachmentPreviewCount(root) >= expectedPreviewCount) return true;
+      // A brief composer spinner can disappear without ever creating a file.
+      // Only fall back after a full quiet interval. Sustained activity goes
+      // to the bounded completion wait, never to a second file dispatch.
+      const pending = visibleUploadBusy(root) || (expectedPreviewCount === 1 && root.querySelector?.(".with-file-preview"));
+      if (pending) {
+        if (Date.now() - started >= timeoutMs) return true;
+        idleSince = Date.now();
+      } else if (Date.now() - idleSince >= timeoutMs) return false;
       await sleep(100);
     }
-    return false;
   }
 
-  async function uploadImages(input, images) {
+  async function uploadImages(input, images, url) {
     if (!images?.length) return;
     await preparePhase(input, "uploading");
     const previewsBefore = attachmentPreviewCount();
@@ -216,6 +222,8 @@
       const file = new File([decodeBase64(image.base64)], image.name || `reference-${index + 1}.png`, { type: image.mimeType || "image/png" });
       const expectedPreviewCount = previewsBefore + index + 1;
       const fileInput = await findUploadInput();
+      if (url) assertConversation(url);
+      const started = Date.now();
       if (fileInput) {
         const transfer = new DataTransfer();
         transfer.items.add(file);
@@ -226,28 +234,42 @@
       }
       let startedUpload = fileInput && await waitForUploadSignal(expectedPreviewCount, 5_000);
       if (!startedUpload) {
+        if (url) assertConversation(url);
         if (!dispatchCodePaste(file)) throw new GeminiAdapterError("selector_missing", `找不到 Gemini 第 ${index + 1} 张图片的代码上传目标`);
         startedUpload = await waitForUploadSignal(expectedPreviewCount, 5_000);
         if (!startedUpload) {
+          if (url) assertConversation(url);
           dispatchCodeDrop(file);
           startedUpload = await waitForUploadSignal(expectedPreviewCount, 5_000);
         }
       }
       if (!startedUpload) throw new GeminiAdapterError("upload_failed", `Gemini 第 ${index + 1} 张参考图上传未启动，请刷新 Gemini 页面后重试`);
-      const started = Date.now();
+      // Keep painting without re-uploading.
+      let lastWake = started;
       let ready = false, stable = false;
-      while (Date.now() - started < 60_000) {
+      while (Date.now() - started < 90_000) {
+        if (Date.now() - lastWake >= 1500) {
+          refreshBackgroundView();
+          lastWake = Date.now();
+        }
         const root = composerRoot();
         const count = attachmentPreviewCount(root);
         if (count > expectedPreviewCount) throw new GeminiAdapterError("upload_failed", "Gemini 检测到多余附件，已停止上传");
-        const complete = !visibleUploadBusy(root) && count === expectedPreviewCount;
+        const busy = visibleUploadBusy(root);
+        const complete = !busy && count === expectedPreviewCount;
         if (complete && ready) { stable = true; break; }
+        // Give active uploads a bounded grace period. A missing preview
+        // with no activity still fails at the original deadline.
+        if (!busy && !complete && Date.now() - started >= 60_000) break;
         ready = complete;
         await sleep(500);
       }
       const root = composerRoot();
-      if (!stable || visibleUploadBusy(root) || attachmentPreviewCount(root) !== expectedPreviewCount) {
-        throw new GeminiAdapterError("upload_failed", `Gemini 第 ${index + 1} 张参考图上传超时`);
+      const busy = visibleUploadBusy(root);
+      const count = attachmentPreviewCount(root);
+      if (!stable || busy || count !== expectedPreviewCount) {
+        const detail = busy ? "上传进度仍未结束" : `附件预览未稳定（${count}/${expectedPreviewCount}）`;
+        throw new GeminiAdapterError("upload_failed", `Gemini 第 ${index + 1} 张参考图上传超时，${detail}，未发送提示词`);
       }
     }
   }
@@ -471,7 +493,7 @@
       const prompt = input.prompt || "";
       const images = input.images || [];
       if (!prompt.trim() && !images.length) throw new GeminiAdapterError("empty_task", "没有可发送的内容");
-      await uploadImages(input, images);
+      await uploadImages(input, images, url);
       assertConversation(url);
       await preparePhase(input, "sending");
       refreshBackgroundView();

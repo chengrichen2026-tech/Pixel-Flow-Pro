@@ -170,7 +170,7 @@ test("Studio releases only the composer after pinning the job, keeps five shared
   const code=src.slice(src.indexOf("async function advanceQueueByMode()"),src.indexOf("async function updateScheduler(work)"));
   const messages=new Map(),env={studioHasOwnRecord,browserTaskMessages:messages,activeTeamWebJobs:new Map(),
     queue:{running:[],waiting:["m1","j1","m2","j2","m3","j3"]},MAX_CONCURRENCY:5,MAX_BROWSER_CONCURRENCY:5,
-    isStudio:()=>true,isLocalWebMode:()=>true,taskGenerationMode:async key=>key[0]==="m"?"midjourney":"jimeng"};
+    isStudio:()=>true,isLocalWebMode:()=>true,taskSchedulingInfo:async key=>({mode:key[0]==="m"?"midjourney":"jimeng"})};
   const advance=vm.runInNewContext("("+code+")",env);
   await advance();assert.deepEqual([...env.queue.running],["m1","j1"]);
   messages.set("m1",mjWaiting);

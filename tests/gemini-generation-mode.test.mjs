@@ -18,7 +18,8 @@ test("Gemini web mode is packaged and dispatched through its own local adapter",
   assert.match(background, /sendWithCurrentGeminiAdapter/);
   assert.match(background, /type: provider === "gemini" \? "EXECUTE_IN_GEMINI" : "EXECUTE_IN_CHATGPT"/);
   assert.match(background, /type: provider === "gemini" \? "RESUME_GEMINI_RESULT" : "RESUME_CHATGPT_RESULT"/);
-  assert.match(content, /GEMINI_ADAPTER_VERSION = 17/);
+  const { GEMINI_ADAPTER_VERSION } = await import("../src/background/gemini-adapter-bridge.ts");
+  assert.ok(content.includes(`GEMINI_ADAPTER_VERSION = ${GEMINI_ADAPTER_VERSION};`));
   assert.match(content, /input\[type="file"\]/);
   assert.match(content, /generatedImages\(latest\)/);
   assert.match(content, /naturalWidth >= 256/);
@@ -27,7 +28,7 @@ test("Gemini web mode is packaged and dispatched through its own local adapter",
   assert.match(content, /button\.getAttribute\("aria-disabled"\) !== "true"/);
   assert.doesNotMatch(content, /Gemini 发送按钮不可用/);
   const submit = content.slice(content.indexOf("async function submitTask("), content.indexOf("async function resumeTask("));
-  assert.ok(submit.indexOf("await uploadImages(input, images)") < submit.indexOf("const draft = await prepareDraft"));
+  assert.ok(submit.indexOf("await uploadImages(input, images, url)") < submit.indexOf("const draft = await prepareDraft"));
   assert.match(content, /target\.isConnected && target\.getClientRects\(\)\.length > 0/);
   assert.match(content, /type: "TASK_RESULT"/);
   assert.ok(manifest.host_permissions.includes("https://gemini.google.com/*"));
@@ -193,7 +194,8 @@ async function uploadHarness({ lazy = false, native = "ready", paste = true, dro
       if (event.type !== "change") return;
       events.push("file");
       if (native === "ready") previews += this.files.length;
-      if (native === "busy") busy = true;
+      if (["busy", "slow", "stalled", "hidden", "transient"].includes(native)) busy = true;
+      if (native === "extra") previews += 2;
       if (native === "deferred") composer.pending = true;
     }
   }
@@ -201,8 +203,12 @@ async function uploadHarness({ lazy = false, native = "ready", paste = true, dro
     files = [];
     items = { add: file => this.files.push(file) };
   }
-  class Event {
-    constructor(type, init = {}) { this.type = type; Object.assign(this, init); }
+  class TransferEvent extends Event {
+    constructor(type, init) {
+      super(type, init);
+      this.clipboardData = init.clipboardData;
+      this.dataTransfer = init.dataTransfer;
+    }
   }
   const input = new FakeInput();
   const documentOnlyInput = new FakeInput();
@@ -239,21 +245,29 @@ async function uploadHarness({ lazy = false, native = "ready", paste = true, dro
       return [];
     }
   };
+  const window = new EventTarget();
+  document.hidden = native === "hidden";
+  window.addEventListener("pixel-flow-refresh-view", () => {
+    if (busy) { busy = false; previews++; events.push("render"); }
+  });
   const context = vm.createContext({
-    atob, document, editor: () => target, HTMLInputElement: FakeInput, DataTransfer: Transfer,
+    atob, document, window, editor: () => target, HTMLInputElement: FakeInput, DataTransfer: Transfer,
     File: class { constructor(_parts, name) { this.name = name; } },
-    Event, ClipboardEvent: Event, DragEvent: Event, Date: { now: () => now },
+    Event, ClipboardEvent: TransferEvent, DragEvent: TransferEvent, Date: { now: () => now },
     GeminiAdapterError: class extends Error { constructor(reason, message) { super(message); this.reason = reason; } },
     preparePhase: async () => {},
     sleep: async ms => {
       now += ms;
+      if (native === "transient" && now >= 1000) busy = false;
       if (composer.pending && now >= 7000) { composer.pending = false; previews++; }
-      if (busy && now >= 2_000) { busy = false; previews += 1; }
+      if (busy && ((native === "busy" && now >= 2_000) || (native === "slow" && now >= 65_000))) {
+        busy = false; previews += 1;
+      }
     }
   });
   vm.runInContext(`${section}\nthis.runUpload = uploadImages;`, context);
   return {
-    events,
+    events, elapsed: () => now,
     run: () => context.runUpload({ projectId: "p", taskId: "t" }, [{ base64: "YQ==", name: "product.png", mimeType: "image/png" }])
   };
 }
@@ -274,6 +288,32 @@ test("Gemini waits for an upload already in progress without sending duplicate r
   const harness = await uploadHarness({ native: "busy" });
   await harness.run();
   assert.deepEqual(harness.events, ["file"]);
+});
+
+test("Gemini keeps hidden attachment previews rendering after upload starts", async () => {
+  const h = await uploadHarness({ native: "hidden" });
+  await h.run();
+  assert.deepEqual(h.events, ["file", "render"]);
+});
+
+test("Gemini allows slow active uploads to settle once and times out stalled ones", async () => {
+  const slow = await uploadHarness({ native: "slow" });
+  await slow.run();
+  assert.ok(slow.elapsed() >= 65_500);
+  assert.deepEqual(slow.events, ["file"]);
+  const stalled = await uploadHarness({ native: "stalled" });
+  await assert.rejects(stalled.run, /上传超时.*进度/);
+  assert.equal(stalled.elapsed(), 90_000);
+  assert.deepEqual(stalled.events, ["file"]);
+});
+
+test("Gemini still requires a real preview and rejects duplicates", async () => {
+  const deferred = await uploadHarness({ native: "deferred" });
+  await deferred.run();
+  assert.ok(deferred.elapsed() >= 7500);
+  assert.deepEqual(deferred.events, ["file"]);
+  const extra = await uploadHarness({ native: "extra" });
+  await assert.rejects(extra.run, /多余附件/);
 });
 
 test("Gemini reports an upload that never started after exhausting code upload methods", async () => {
@@ -503,4 +543,11 @@ test("A silent refresh reports only an acknowledged render pass and has no send 
   document.hidden=false;
   assert.equal(fn(),false);
   assert.equal(ticks,1);
+});
+
+test("a brief spinner without any attachment does not suppress the paste fallback", async () => {
+  const h = await uploadHarness({ native: "transient" });
+  await h.run();
+  assert.deepEqual(h.events, ["file", "focus", "paste"]);
+  assert.ok(h.elapsed() >= 6000 && h.elapsed() < 10000);
 });

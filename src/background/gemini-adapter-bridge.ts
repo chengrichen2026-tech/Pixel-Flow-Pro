@@ -1,4 +1,4 @@
-export const GEMINI_ADAPTER_VERSION = 17;
+export const GEMINI_ADAPTER_VERSION = 19;
 
 // A live listener can be waiting forever for the background SPA to render.
 // Reload only the owned, submitted conversation and resume observation with its old baseline.

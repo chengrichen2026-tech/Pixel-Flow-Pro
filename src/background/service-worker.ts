@@ -35,7 +35,7 @@ import { canRestartMjComposer, acceptsMjEvent, pinnedMjJob, studioHasOwnRecord, 
 import { readJimengOriginal } from "./jimeng-original";
 import { isStudio } from "./chatgpt-url";
 import { asWebProvider, webProviders } from "../domain/generation-ui";
-import { refreshGeminiView, waitForGeminiPage, geminiNeedsRefresh, probeGeminiAdapter, sendWithCurrentGeminiAdapter } from "./gemini-adapter-bridge";
+import { GEMINI_ADAPTER_VERSION, refreshGeminiView, waitForGeminiPage, geminiNeedsRefresh, probeGeminiAdapter, sendWithCurrentGeminiAdapter } from "./gemini-adapter-bridge";
 import { TaskTabGrouper } from "./task-tab-grouper";
 import { ConversationUnavailableError, TabRegistry, createWebTaskTab } from "./tab-registry";
 import { prepareSilentTab, validSilentWait } from "./silent-web";
@@ -1650,6 +1650,7 @@ async function executeTask(projectId, taskId) {
       prompt: isStudio(provider) ? task.prompt : request.prompt,
       images: request.images,
       expectsImages: true,
+      inputCount: request.images.length,
       startedAt: Date.now(),
       phase: "preparing_tab"
     };
@@ -1697,6 +1698,7 @@ async function executeTask(projectId, taskId) {
     });
   }
 }
+var browserLaunchTimer;
 async function startWaitingTasks() {
   const running = new Set(queue.running);
   const state = await chrome.storage.session.get("activeTaskScopes");
@@ -1709,7 +1711,18 @@ async function startWaitingTasks() {
     if (!scope) continue;
     if (isLocalWebMode(await taskGenerationMode(key))) {
       const waitMs = Math.max(0, BROWSER_LAUNCH_GAP_MS - (Date.now() - lastBrowserLaunchAt));
-      if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      if (waitMs) {
+        // Never sleep inside schedulerWrites. Let live tabs acknowledge
+        // uploads, submission and cancellation throughout the launch gap.
+        if (browserLaunchTimer === undefined) {
+          browserLaunchTimer = setTimeout(() => {
+            browserLaunchTimer = undefined;
+            // Re-read the queue instead of launching a possibly canceled key.
+            void updateScheduler(async () => {}).catch(error => console.error("Browser launch scheduling failed", error));
+          }, waitMs);
+        }
+        continue;
+      }
       lastBrowserLaunchAt = Date.now();
     }
     active.set(key, scope.projectId);
@@ -1718,19 +1731,33 @@ async function startWaitingTasks() {
   await chrome.storage.session.set({ activeTaskScopes: [...active] });
 }
 async function taskGenerationMode(key) {
+  return (await taskSchedulingInfo(key)).mode;
+}
+async function taskSchedulingInfo(key, projects = new Map()) {
   const scope = pendingScopes.get(key) ?? parseTaskScopeKey(key);
-  if (!scope) return "browser";
-  const project = await projectRepository.loadProject(scope.projectId);
+  if (!scope) return { mode: "browser" };
+  if (!projects.has(scope.projectId)) projects.set(scope.projectId, await projectRepository.loadProject(scope.projectId));
+  const project = projects.get(scope.projectId);
   const task = project?.graph.nodes.find((node) => node.id === scope.taskId && node.kind === "task");
-  return normalizedGenerationMode(task?.generationMode);
+  const mode = normalizedGenerationMode(task?.generationMode);
+  const geminiBatch = mode === "gemini" && task?.batchParentTaskId
+    ? createTaskScopeKey(scope.projectId, task.batchParentTaskId) : undefined;
+  return { mode, geminiBatch };
 }
 async function advanceQueueByMode() {
   let slots = Math.max(0, MAX_CONCURRENCY - queue.running.length);
   if (!slots || !queue.waiting.length) return;
   const busyStudios = new Set([...activeTeamWebJobs.values()].map(a => a.job.webProvider));
+  // Pages can become ready together even with staggered launches. Reserve the composer
+  // before launch and derive reservations anew on each pass, including retries.
+  const projects = new Map();
+  const preparingBatches = new Set();
   let browserRunning = activeTeamWebJobs.size;
   for (const key of queue.running) {
-    const runningMode = await taskGenerationMode(key);
+    const { mode: runningMode, geminiBatch } = await taskSchedulingInfo(key, projects);
+    if (geminiBatch && !["submitted", "manual_action"].includes(browserTaskMessages.get(key)?.phase)) {
+      preparingBatches.add(geminiBatch);
+    }
     if (isStudio(runningMode) && !studioHasOwnRecord(browserTaskMessages.get(key))) busyStudios.add(runningMode);
     if (isLocalWebMode(runningMode)) browserRunning += 1;
   }
@@ -1741,12 +1768,14 @@ async function advanceQueueByMode() {
       waiting.push(key);
       continue;
     }
-    const mode = await taskGenerationMode(key);
+    const { mode, geminiBatch } = await taskSchedulingInfo(key, projects);
     if (isLocalWebMode(mode) && browserRunning >= MAX_BROWSER_CONCURRENCY) {
       waiting.push(key);
       continue;
     }
     if (isStudio(mode) && busyStudios.has(mode)) { waiting.push(key); continue; }
+    if (geminiBatch && preparingBatches.has(geminiBatch)) { waiting.push(key); continue; }
+    if (geminiBatch) preparingBatches.add(geminiBatch);
     if (isStudio(mode)) busyStudios.add(mode);
     promoted.push(key);
     slots -= 1;
@@ -2156,10 +2185,11 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
   if (raw?.type === "WEB_IMG_STATUS" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
     void Promise.all([teamWebWorkerSettings(),teamGatewaySettings().catch(()=>null),schedulerReady,chrome.windows.getLastFocused().catch(()=>null)]).then(([settings,team,,window])=>sendResponse({
       version: 38, mjIndependentViewer:true, mjFastRetryMs:MJ_FAST_RETRY_MS, mjFastRetryLimit:MJ_FAST_RETRY_LIMIT,
+      geminiAdapterVersion:GEMINI_ADAPTER_VERSION, geminiBatchUploadLimit:1, nonBlockingWebLaunch:true,
       canvasActive:sender.tab?.active, canvasWindowSelected:window?.id===sender.tab?.windowId, memberConfigured:Boolean(team), paired:Boolean(settings.deviceToken&&settings.workerId),
       webTaskActivations,
       webProgress:[...browserTaskMessages.entries()].filter(([,m])=>["jimeng","midjourney","gemini"].includes(m.browserProvider)).map(([key,m])=>({
-        provider:m.browserProvider,taskId:m.taskId,phase:m.phase,recordFound:!!m.recordId,refreshes:m.feedRefreshCount||0,collecting:collectingWebImages.has(key),
+        provider:m.browserProvider,taskId:m.taskId,phase:m.phase,inputCount:m.inputCount,recordFound:!!m.recordId,refreshes:m.feedRefreshCount||0,collecting:collectingWebImages.has(key),
         mjStage:m.mjStage,composerRestarts:m.mjAttempt,mjFastChecks:m.mjFastChecks,readbackErrors:m.readbackErrors,startedAt:m.startedAt,submittedAt:m.submittedAt,
         backgroundChecks:m.backgroundChecks||0,lastCheck:m.lastCheck,workspace:m.recoveryWorkspace,loaded:m.loaded,expectedCount:m.expectedCount,cards:m.cards,downloadMethod:m.downloadMethod,originalChecks:m.originalChecks
       })),

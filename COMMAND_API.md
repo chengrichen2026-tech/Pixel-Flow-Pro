@@ -112,13 +112,17 @@ webimg.status 返回扩展后台版本、当前画布是否为活动标签页（
 
 webimg.status 的 canvasActive 说明画布标签在本窗口内是否选中，canvasWindowSelected 说明画布窗口是否为最近获得焦点的 Chrome 窗口。webTaskActivations 为本次后台进程启动以来受管任务标签页被选中的次数，重启后清零。webProgress 返回运行中的网页任务阶段、发现记录与否、刷新次数和取图状态。
 
-Gemini 正在运行时，可对当前画布的任务发送单条命令 `{"op":"webimg.refresh","taskId":"task-…"}`。该命令只请求一次后台渲染检查，不切标签、不重载、也不发送提示词；`refreshed: true` 仅表示任务页确认了这一轮检查，不代表生成已完成。前台标签、非本任务标签或已经结束的任务不会被刷新。
+本地 Gemini 图片容器的同一批次一次只准备一项。上一项已提交、转为待人工确认或结束后再启动下一项，已提交的任务可并行生成。只重试失败项时沿用这一规则。用 `webimg.status` 核对 `geminiBatchUploadLimit` 为 1、`geminiAdapterVersion` 为 19，`webProgress` 的 `inputCount` 表示该项实际准备的参考图数量。可见上传进度持续时最多等待 90 秒，附件预览数量不符合预期时不会发送提示词。
+
+Gemini 正在运行时，可对当前画布的任务发送单条命令 `{"op":"webimg.refresh","taskId":"task-…"}`。该命令只请求一次后台渲染检查，不切标签、不重载、也不发送提示词。`refreshed: true` 仅表示任务页确认了这一轮检查，不代表生成已完成。前台标签、非本任务标签或已经结束的任务不会被刷新。
 
 本地即梦和 Midjourney 支持同平台并行。webProgress 中的 recordFound 表示已认领网页记录。Midjourney 的 mjStage、composerRestarts、originalChecks 分别表示准备或观察阶段、编辑器恢复次数和原图检查次数。完成后请同时核对 run.list、输出边及图片资产。
 
 本地 Midjourney 在已绑定作品后打开「真实对话」会单独显示作品，不替换取图标签。原创建页已关闭且只取到部分图片时，复用同一个后台作品页限次补查。webimg.status 的 mjIndependentViewer 为 true 表示支持此行为。
 
 本地 Midjourney 页面提示已完成或已取回部分原图后，后台会在同一作品上补查缺失的原图，四张收齐后一起写入。每轮结束后等 3 秒，最多快速补查 5 次，保留常规 30 秒恢复检查。补查不会重新提交生成。webimg.status 返回 mjFastRetryMs 和 mjFastRetryLimit。webProgress 的 loaded 表示已缓存的原图数，mjFastChecks 是 originalChecks 中的快速补查次数，未发生时可省略。
+
+当 `webimg.status` 返回 `nonBlockingWebLaunch: true` 时，本机 Web 任务仍按 6 秒间隔启动标签页。间隔内其他任务的上传、提交和取消可以继续处理。图片容器返回的文字卡单独排在图片下方，图片连续编号。
 
 ## 本地存储
 

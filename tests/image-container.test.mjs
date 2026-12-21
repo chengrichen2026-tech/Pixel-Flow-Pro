@@ -179,3 +179,118 @@ test("canvas retries edge rendering after newly inserted nodes are measured", as
   assert.doesNotMatch(app, /measured:previous\?\.measured/);
   assert.match(app, /\[s\.project,edgeMenu\?\.id,nodesInitialized\]/);
 });
+
+async function geminiQueue() {
+  const { default: vm } = await import("node:vm");
+  const { createTaskScopeKey, parseTaskScopeKey } = await import("../src/background/task-scope.ts");
+  const code = await source("src/background/service-worker.ts");
+  const nodes = [
+    ...["1", "2", "3", "4"].map(id => ({ id, generationMode: "gemini", batchParentTaskId: "batch" })),
+    { id: "single", generationMode: "gemini" },
+    { id: "api", generationMode: "api", batchParentTaskId: "batch" }
+  ].map(task => ({ ...task, kind: "task" }));
+  const key = (id, project = "p") => createTaskScopeKey(project, id);
+  const env = {
+    MAX_CONCURRENCY, MAX_BROWSER_CONCURRENCY, createTaskScopeKey, parseTaskScopeKey,
+    projectRepository: { loadProject: async () => ({ graph: { nodes } }) },
+    isLocalWebMode: mode => mode === "gemini", normalizedGenerationMode: mode => mode, isStudio: () => false,
+    pendingScopes: new Map(), activeTeamWebJobs: new Map(), browserTaskMessages: new Map(),
+    queue: { running: [], waiting: ["1", "2", "3", "4"].map(id => key(id)) }
+  };
+  const section = code.slice(code.indexOf("async function startWaitingTasks()"), code.indexOf("async function updateScheduler(work)"));
+  const advance = vm.runInNewContext(section + "\nadvanceQueueByMode", env);
+  return { env, advance, key };
+}
+
+test("Gemini container admits only one sibling until submission, then overlaps generation", async () => {
+  const { env, advance, key } = await geminiQueue();
+  await advance();
+  assert.deepEqual([...env.queue.running], [key("1")]);
+  for (const phase of ["preparing_tab", "waiting_page", "uploading", "sending"]) {
+    env.browserTaskMessages.set(key("1"), { phase });
+    await advance();
+    assert.deepEqual([...env.queue.running], [key("1")]);
+  }
+  env.browserTaskMessages.set(key("1"), { phase: "submitted" });
+  await advance();
+  assert.deepEqual([...env.queue.running], [key("1"), key("2")]);
+  // Failure or cancellation removes the active child, with no stale batch lock.
+  env.queue.running = [key("1")];
+  await advance();
+  assert.deepEqual([...env.queue.running], [key("1"), key("3")]);
+  assert.deepEqual([...env.queue.waiting], [key("4")]);
+});
+
+test("A Gemini batch retry does not block independent tasks or another canvas", async () => {
+  const { env, advance, key } = await geminiQueue();
+  env.queue.waiting = [key("1"), key("2"), key("single"), key("api"), key("1", "other")];
+  await advance();
+  assert.deepEqual([...env.queue.running], [key("1"), key("single"), key("api"), key("1", "other")]);
+  assert.deepEqual([...env.queue.waiting], [key("2")]);
+  env.browserTaskMessages.set(key("1"), { phase: "submitted" });
+  await advance();
+  assert.equal(env.queue.running.length, 5);
+  assert.equal(env.queue.running.at(-1), key("2"));
+});
+
+test("container text replies stay below images and never consume image numbers", async () => {
+  const task = { kind: "task", generationMode: "gemini", position: {x:0,y:0}, runCount: 0 };
+  const children = ["a","b","c"].map(id => ({ ...task, id, hidden:true, batchParentTaskId:"parent" }));
+  const parent = { ...task, id:"parent", batchItems:children.map(({id}) => ({taskId:id,status:"queued"})) };
+  let project = { id:"p", graph:{ nodes:[parent,...children], edges:[] } };
+  for (const id of ["a","b","c"]) {
+    project = await applyTaskMessage(project,
+      {type:"TASK_RESULT",projectId:"p",taskId:id,images:[{base64:"YQ==",mimeType:"image/png"}],responseText:id==="a"?"":id},
+      async () => "asset-"+id, {status:"completed"});
+  }
+  const images = project.graph.nodes.filter(n=>n.kind==="result");
+  const texts = project.graph.nodes.filter(n=>n.kind==="text_result");
+  assert.deepEqual(images.map(n=>n.title),["生成结果1","生成结果2","生成结果3"]);
+  assert.deepEqual(images.map(n=>n.position.x),[560,920,1280]);
+  assert.deepEqual(texts.map(n=>n.text),["b","c"]);
+  assert.ok(texts.every(n=>n.taskId==="parent"));
+  assert.deepEqual(texts.map(n=>n.title),["文字结果 1","文字结果 2"]);
+  assert.ok(texts.every(n=>n.position.y>=360));
+  assert.ok(Math.abs(texts[0].position.x-texts[1].position.x)>=360);
+  assert.ok(project.graph.edges.every(e=>e.source==="parent"));
+  assert.equal(project.graph.nodes[0].runCount,1);
+});
+
+test("opening a GPT batch never holds Gemini upload acknowledgements behind launch delays", {timeout:2000}, async () => {
+  const { default: vm } = await import("node:vm");
+  const { KeyedSerialQueue } = await import("../src/background/keyed-serial-queue.ts");
+  const code = await source("src/background/service-worker.ts");
+  let now = 100_000;
+  const session = {}, timers = [], launches = [], acknowledgements = [];
+  const ids = ["gemini", "gpt1", "gpt2", "gpt3", "gpt4"];
+  const env = {
+    schedulerWrites: new KeyedSerialQueue(), schedulerReady: Promise.resolve(),
+    MAX_CONCURRENCY, MAX_BROWSER_CONCURRENCY, BROWSER_LAUNCH_GAP_MS, lastBrowserLaunchAt:0, browserLaunchTimer:undefined,
+    Date:{now:()=>now}, setTimeout(callback, delay) { timers.push({ callback, delay }); return timers.length; },
+    queue: { running: [...ids], waiting: [] }, browserTaskMessages:new Map(),
+    pendingScopes: new Map(ids.map(taskId=>[taskId,{taskId,projectId:"p"}])),
+    isLocalWebMode:()=>true, normalizedGenerationMode:mode=>mode,
+    projectRepository:{ loadProject:async()=>({graph:{nodes:ids.map(id=>({id,kind:"task",generationMode:id==="gemini"?id:"browser"}))}}) },
+    chrome:{storage:{session:{get:async()=>session,set:async values=>Object.assign(session,values)}}},
+    saveScheduler:async()=>{},
+    executeTask(_project,id) {
+      launches.push([id,now]);
+      if(id==="gemini") void env.updateScheduler(()=>acknowledgements.push(now));
+    }
+  };
+  vm.runInNewContext(code.slice(code.indexOf("async function startWaitingTasks()"),code.indexOf("async function deleteProjectFast(")),env);
+  await env.updateScheduler(()=>{});
+  await env.updateScheduler(()=>{ env.queue.running=env.queue.running.filter(id=>id!=="gpt2"); });
+  assert.deepEqual(acknowledgements,[100_000]);
+  for(const id of ["gpt1","gpt3","gpt4"]) {
+    assert.equal(timers.length,1);
+    const timer=timers.shift();
+    assert.equal(timer.delay,6000);
+    now+=timer.delay;
+    timer.callback();
+    await env.schedulerWrites.run("scheduler",()=>{});
+    assert.deepEqual(launches.at(-1),[id,now]);
+  }
+  assert.equal(launches.length,4);
+  assert.equal(timers.length,0);
+});

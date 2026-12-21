@@ -5139,7 +5139,7 @@ function geminiNeedsRefresh(message, tab, probe, now) {
 	if (!url || !/^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+$/i.test(url)) return false;
 	return !message.expectedConversationUrl || message.expectedConversationUrl === "https://gemini.google.com/app" || message.expectedConversationUrl === url;
 }
-var isCurrentAdapter = (value) => Boolean(value && typeof value === "object" && value.adapterVersion === 17);
+var isCurrentAdapter = (value) => Boolean(value && typeof value === "object" && value.adapterVersion === 19);
 async function probeGeminiAdapter(tabs, tabId, message) {
 	try {
 		const state = await tabs.sendMessage(tabId, {
@@ -6102,7 +6102,7 @@ function getTaskInputs(graph, taskId) {
 function appendResult(graph, taskId, imageAssetId) {
 	const task = findTask(graph, taskId);
 	const owner = task.batchParentTaskId ? findTask(graph, task.batchParentTaskId) : task;
-	const existingResults = graph.edges.filter((edge) => edge.source === owner.id && edge.kind === "output").length;
+	const existingResults = task.batchParentTaskId ? graph.nodes.filter((node) => node.kind === "result" && node.taskId === owner.id).length : graph.edges.filter((edge) => edge.source === owner.id && edge.kind === "output").length;
 	const resultId = makeId("result");
 	return {
 		...graph,
@@ -6168,25 +6168,30 @@ function updateBatchParent(project, childTaskId, status, detail) {
 function appendTextResult(graph, taskId, text) {
 	const task = graph.nodes.find((node) => node.id === taskId && node.kind === "task");
 	if (!task) return graph;
-	const outputCount = graph.edges.filter((edge) => edge.source === taskId && edge.kind === "output").length;
-	const textResultCount = graph.nodes.filter((node) => node.kind === "text_result" && node.taskId === taskId).length;
+	const owner = task.batchParentTaskId ? findTask(graph, task.batchParentTaskId) : task;
+	const outputs = new Set(graph.edges.filter((edge) => edge.source === owner.id && edge.kind === "output").map((edge) => edge.target));
+	const textResultCount = graph.nodes.filter((node) => node.kind === "text_result" && (node.taskId === owner.id || outputs.has(node.id))).length;
+	const position = task.batchParentTaskId ? {
+		x: owner.position.x + 560 + textResultCount * 400,
+		y: owner.position.y + 400
+	} : {
+		x: task.position.x + 560,
+		y: task.position.y + outputs.size * 260
+	};
 	const id = makeId("text-result");
 	return {
 		...graph,
 		nodes: [...graph.nodes, {
 			id,
 			kind: "text_result",
-			taskId,
+			taskId: owner.id,
 			title: `文字结果 ${textResultCount + 1}`,
 			text,
-			position: {
-				x: task.position.x + 560,
-				y: task.position.y + outputCount * 260
-			}
+			position
 		}],
 		edges: [...graph.edges, {
 			id: makeId("edge"),
-			source: taskId,
+			source: owner.id,
 			target: id,
 			kind: "output"
 		}]
@@ -8091,6 +8096,7 @@ async function executeTask(projectId, taskId) {
 			prompt: isStudio(provider) ? task.prompt : request.prompt,
 			images: request.images,
 			expectsImages: true,
+			inputCount: request.images.length,
 			startedAt: Date.now(),
 			phase: "preparing_tab"
 		};
@@ -8128,6 +8134,7 @@ async function executeTask(projectId, taskId) {
 		});
 	}
 }
+var browserLaunchTimer;
 async function startWaitingTasks() {
 	const running = new Set(queue.running);
 	const state = await chrome.storage.session.get("activeTaskScopes");
@@ -8138,7 +8145,13 @@ async function startWaitingTasks() {
 		if (!scope) continue;
 		if (isLocalWebMode(await taskGenerationMode(key))) {
 			const waitMs = Math.max(0, BROWSER_LAUNCH_GAP_MS - (Date.now() - lastBrowserLaunchAt));
-			if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+			if (waitMs) {
+				if (browserLaunchTimer === void 0) browserLaunchTimer = setTimeout(() => {
+					browserLaunchTimer = void 0;
+					updateScheduler(async () => {}).catch((error) => console.error("Browser launch scheduling failed", error));
+				}, waitMs);
+				continue;
+			}
 			lastBrowserLaunchAt = Date.now();
 		}
 		active.set(key, scope.projectId);
@@ -8147,18 +8160,29 @@ async function startWaitingTasks() {
 	await chrome.storage.session.set({ activeTaskScopes: [...active] });
 }
 async function taskGenerationMode(key) {
+	return (await taskSchedulingInfo(key)).mode;
+}
+async function taskSchedulingInfo(key, projects = /* @__PURE__ */ new Map()) {
 	const scope = pendingScopes.get(key) ?? parseTaskScopeKey(key);
-	if (!scope) return "browser";
-	const task = (await projectRepository.loadProject(scope.projectId))?.graph.nodes.find((node) => node.id === scope.taskId && node.kind === "task");
-	return normalizedGenerationMode(task?.generationMode);
+	if (!scope) return { mode: "browser" };
+	if (!projects.has(scope.projectId)) projects.set(scope.projectId, await projectRepository.loadProject(scope.projectId));
+	const task = projects.get(scope.projectId)?.graph.nodes.find((node) => node.id === scope.taskId && node.kind === "task");
+	const mode = normalizedGenerationMode(task?.generationMode);
+	return {
+		mode,
+		geminiBatch: mode === "gemini" && task?.batchParentTaskId ? createTaskScopeKey(scope.projectId, task.batchParentTaskId) : void 0
+	};
 }
 async function advanceQueueByMode() {
 	let slots = Math.max(0, 5 - queue.running.length);
 	if (!slots || !queue.waiting.length) return;
 	const busyStudios = new Set([...activeTeamWebJobs.values()].map((a) => a.job.webProvider));
+	const projects = /* @__PURE__ */ new Map();
+	const preparingBatches = /* @__PURE__ */ new Set();
 	let browserRunning = activeTeamWebJobs.size;
 	for (const key of queue.running) {
-		const runningMode = await taskGenerationMode(key);
+		const { mode: runningMode, geminiBatch } = await taskSchedulingInfo(key, projects);
+		if (geminiBatch && !["submitted", "manual_action"].includes(browserTaskMessages.get(key)?.phase)) preparingBatches.add(geminiBatch);
 		if (isStudio(runningMode) && !studioHasOwnRecord(browserTaskMessages.get(key))) busyStudios.add(runningMode);
 		if (isLocalWebMode(runningMode)) browserRunning += 1;
 	}
@@ -8169,7 +8193,7 @@ async function advanceQueueByMode() {
 			waiting.push(key);
 			continue;
 		}
-		const mode = await taskGenerationMode(key);
+		const { mode, geminiBatch } = await taskSchedulingInfo(key, projects);
 		if (isLocalWebMode(mode) && browserRunning >= 5) {
 			waiting.push(key);
 			continue;
@@ -8178,6 +8202,11 @@ async function advanceQueueByMode() {
 			waiting.push(key);
 			continue;
 		}
+		if (geminiBatch && preparingBatches.has(geminiBatch)) {
+			waiting.push(key);
+			continue;
+		}
+		if (geminiBatch) preparingBatches.add(geminiBatch);
 		if (isStudio(mode)) busyStudios.add(mode);
 		promoted.push(key);
 		slots -= 1;
@@ -8636,6 +8665,9 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 			mjIndependentViewer: true,
 			mjFastRetryMs: MJ_FAST_RETRY_MS,
 			mjFastRetryLimit: MJ_FAST_RETRY_LIMIT,
+			geminiAdapterVersion: 19,
+			geminiBatchUploadLimit: 1,
+			nonBlockingWebLaunch: true,
 			canvasActive: sender.tab?.active,
 			canvasWindowSelected: window?.id === sender.tab?.windowId,
 			memberConfigured: Boolean(team),
@@ -8649,6 +8681,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 				provider: m.browserProvider,
 				taskId: m.taskId,
 				phase: m.phase,
+				inputCount: m.inputCount,
 				recordFound: !!m.recordId,
 				refreshes: m.feedRefreshCount || 0,
 				collecting: collectingWebImages.has(key),

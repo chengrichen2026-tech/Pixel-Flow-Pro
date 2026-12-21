@@ -42,7 +42,9 @@ export function getTaskInputs(graph: Graph, taskId: string): Array<{ edgeId: str
 function appendResult(graph: Graph, taskId: string, imageAssetId: string): Graph {
   const task = findTask(graph, taskId);
   const owner = task.batchParentTaskId ? findTask(graph, task.batchParentTaskId) : task;
-  const existingResults = graph.edges.filter(edge => edge.source === owner.id && edge.kind === "output").length;
+  const existingResults = task.batchParentTaskId
+    ? graph.nodes.filter(node => node.kind === "result" && node.taskId === owner.id).length
+    : graph.edges.filter(edge => edge.source === owner.id && edge.kind === "output").length;
   const resultId = makeId("result");
   return {
     ...graph,
@@ -72,13 +74,19 @@ function updateBatchParent(project: Project, childTaskId: string, status: Legacy
 function appendTextResult(graph: Graph, taskId: string, text: string): Graph {
   const task = graph.nodes.find((node): node is TaskNode => node.id === taskId && node.kind === "task");
   if (!task) return graph;
-  const outputCount = graph.edges.filter(edge => edge.source === taskId && edge.kind === "output").length;
-  const textResultCount = graph.nodes.filter(node => node.kind === "text_result" && node.taskId === taskId).length;
+  const owner = task.batchParentTaskId ? findTask(graph, task.batchParentTaskId) : task;
+  // Older container replies can refer to the child while their edge already
+  // points at the parent. Count those too when placing the next text card.
+  const outputs = new Set(graph.edges.filter(edge => edge.source === owner.id && edge.kind === "output").map(edge => edge.target));
+  const textResultCount = graph.nodes.filter(node => node.kind === "text_result" && (node.taskId === owner.id || outputs.has(node.id))).length;
+  const position = task.batchParentTaskId
+    ? { x: owner.position.x + 560 + textResultCount * 400, y: owner.position.y + 400 }
+    : { x: task.position.x + 560, y: task.position.y + outputs.size * 260 };
   const id = makeId("text-result");
   return {
     ...graph,
-    nodes: [...graph.nodes, { id, kind: "text_result", taskId, title: `文字结果 ${textResultCount + 1}`, text, position: { x: task.position.x + 560, y: task.position.y + outputCount * 260 } }],
-    edges: [...graph.edges, { id: makeId("edge"), source: taskId, target: id, kind: "output" }]
+    nodes: [...graph.nodes, { id, kind: "text_result", taskId: owner.id, title: `文字结果 ${textResultCount + 1}`, text, position }],
+    edges: [...graph.edges, { id: makeId("edge"), source: owner.id, target: id, kind: "output" }]
   };
 }
 
