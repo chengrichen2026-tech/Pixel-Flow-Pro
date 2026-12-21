@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readBackgroundSource } from './helpers/background-source.mjs';
 import vm from 'node:vm';
+import { asWebProvider } from '../src/domain/generation-ui.ts';
+import { TeamGatewayUnavailable, teamGatewayRequest } from '../src/background/team-gateway-http.ts';
 import { readFile } from 'node:fs/promises';
 const source = await readBackgroundSource();
 function section(start, end) { return source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start))); }
@@ -85,11 +87,11 @@ test('team submitter keeps polling an existing job across a transient gateway ou
   const progress = [];
   let attempts = 0;
   const context = vm.createContext({
-    Error, Promise,
+    TeamGatewayUnavailable, Error, Promise,
     setTimeout: callback => callback(),
     teamGatewayRequest: async () => {
       attempts += 1;
-      if (attempts === 1) throw new Error('无法连接团队生图服务，请检查网关地址、网络和服务状态');
+      if (attempts === 1) throw new TeamGatewayUnavailable();
       return { status: 'completed', images: [{ mimeType: 'image/png', base64: 'done' }] };
     },
     downloadTeamGatewayImages: async job => job.images,
@@ -312,4 +314,174 @@ test('signed result does not bypass a taskbox authorization failure', async () =
   vm.runInContext(section('async function downloadTeamGatewayImages(', 'async function createTeamPreview('), context);
   await assert.rejects(context.downloadTeamGatewayImages({ id: 'proxy-auth', images: [{ mimeType: 'image/png', downloadUrl: 'https://relay.example/results/a', proxyPath: '/jobs/proxy-auth/result-file', sha256: 'verified' }] }), /unauthorized/);
   assert.equal(directRequests, 0);
+});
+
+function uploadRuntime(request) {
+  const context = vm.createContext({
+    teamGatewayRequest: request, TeamGatewayUnavailable, asWebProvider,
+    setTimeout: callback => callback(),
+  });
+  vm.runInContext(section('const TEAM_GATEWAY_CHUNK_CHARACTERS', 'async function downloadTeamGatewayImages('), context);
+  vm.runInContext(section('async function waitForTeamGatewayJob(', 'async function recoverTeamTaskResult('), context);
+  return context;
+}
+
+test('uncertain submit reads the original job before any retry and never deletes it', async () => {
+  for (const status of ['queued', 'running', 'completed', 'canceled', 'failed', 'uploading']) {
+    const calls = [];
+    const ctx = uploadRuntime(async (path, options) => {
+      calls.push(`${options?.method ?? 'GET'} ${path}`);
+      if (path === '/health') return { protocolVersion: 10 };
+      if (path === '/jobs') return { id: 'original', status: 'uploading' };
+      if (path === '/jobs/original') return { id: 'original', status };
+      if (calls.length === 3) throw new TeamGatewayUnavailable();
+      return { id: 'original', status: 'queued' };
+    });
+    const job = await ctx.submitTeamGatewayJob({ requestId: 'run-a', images: [] });
+    const submit = 'POST /jobs/original/submit';
+    assert.deepEqual(calls, ['GET /health', 'POST /jobs', submit, 'GET /jobs/original', ...(status === 'uploading' ? [submit] : [])]);
+    assert.equal(job.id, 'original');
+    assert.equal(job.status, status === 'uploading' ? 'queued' : status);
+  }
+});
+
+test('two concurrent interrupted uploads retry only their own unconfirmed chunk', async () => {
+  const events = { a: [], b: [] };
+  const ctx = uploadRuntime(async (path, options) => {
+    if (path === '/health') return { protocolVersion: 10 };
+    const [, , id, op] = path.split('/');
+    const log = events[id];
+    if (op === 'input-chunks') {
+      const { chunkIndex, base64 } = JSON.parse(options.body);
+      assert.equal(base64[0], id);
+      log.push(chunkIndex);
+      if (log.length === 2) throw new TeamGatewayUnavailable();
+      return {};
+    }
+    log.push(op ?? 'read');
+    return { id, status: op === 'submit' ? 'queued' : 'uploading' };
+  });
+  await Promise.all(Object.keys(events).map(id => ctx.submitTeamGatewayJob({ images: [{ base64: id.repeat(600004) }] }, id)));
+  for (const log of Object.values(events)) assert.deepEqual(log, [0, 1, 'read', 1, 'submit']);
+});
+
+test('cancellation, invalid status and permanent refusal all stop upload without destructive cleanup', async () => {
+  for (const reason of ['cancel', 'invalid', 'denied']) {
+    let active = true;
+    const calls = [];
+    const ctx = uploadRuntime(async (path, options) => {
+      if (path === '/health') return { protocolVersion: 10 };
+      calls.push(options?.method || 'GET');
+      if (reason === 'denied') throw new Error('denied');
+      if (options) throw new TeamGatewayUnavailable();
+      active = false;
+      return reason === 'invalid' ? {} : { id: 'a', status: 'uploading' };
+    });
+    await assert.rejects(ctx.submitTeamGatewayJob({ images: [], assertActive() {
+      if (!active) throw new Error('cancel');
+    } }, 'a'), /cancel|无效|denied/);
+    assert.deepEqual(calls, reason === 'denied' ? ['POST'] : ['POST', 'GET']);
+  }
+});
+
+test('HTTP upload timeout and lost response return control to the status check, quota errors stay fatal', async t => {
+  const previousChrome = globalThis.chrome;
+  globalThis.chrome = { storage: { local: { get: async () => ({ pixelFlowTeamMemberToken: 'pfm_' + 'x'.repeat(32) }) } } };
+  t.after(() => { if (previousChrome) globalThis.chrome = previousChrome; else delete globalThis.chrome; });
+  const fake = t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('offline'); });
+  const send = () => teamGatewayRequest('/jobs/a/submit', { method: 'POST' });
+  await assert.rejects(send(), TeamGatewayUnavailable);
+  assert.ok(fake.mock.calls[0].arguments[1].signal instanceof AbortSignal);
+  fake.mock.mockImplementation(async () => new Response('{'));
+  await assert.rejects(send(), TeamGatewayUnavailable);
+  fake.mock.mockImplementation(async () => new Response('', { status: 503, headers: { 'Retry-After': '5' } }));
+  await assert.rejects(send(), e => e instanceof TeamGatewayUnavailable && e.retryAfterMs === 5000);
+  fake.mock.mockImplementation(async () => Response.json({ error: '今日额度已用完' }, { status: 429 }));
+  await assert.rejects(send(), e => !(e instanceof TeamGatewayUnavailable) && /额度/.test(e.message));
+  assert.equal(fake.mock.callCount(), 4);
+});
+
+test('a late upload failure cannot fail a replacement run on the same card', async () => {
+  const oldRun = { id: 'old', status: 'uploading' };
+  const reports = [];
+  const ctx = vm.createContext({
+    queue: { running: ['p:t'] }, createTaskScopeKey: () => 'p:t',
+    database: { runs: { get: async id => id === 'old' ? oldRun : null } },
+    taskRunRepository: { list: async () => [oldRun] },
+    isTerminalRunStatus: status => status === 'canceled',
+    updateScheduler: callback => callback(),
+    teamGatewaySettings: async () => {},
+    readTeamGatewayJob: async () => {
+      oldRun.status = 'canceled';
+      throw new Error('late failure');
+    },
+    persistAndBroadcast: async message => reports.push(message),
+  });
+  vm.runInContext(section('async function executeTeamTask(', 'async function executeTask('), ctx);
+  await ctx.executeTeamTask('p', 't', {}, { apiJobId: 'old-job' });
+  assert.deepEqual(reports, []);
+  assert.deepEqual(ctx.queue.running, ['p:t']);
+});
+
+test('reconnecting during delivery preserves the current run stage', async () => {
+  const stages = [];
+  let count = 0;
+  const ctx = uploadRuntime(async () => {
+    if (!count++) throw new TeamGatewayUnavailable();
+    return { status: 'completed' };
+  });
+  ctx.downloadTeamGatewayImages = async () => [];
+  await ctx.waitForTeamGatewayJob('original', (_, status) => stages.push(status), 'delivering');
+  assert.deepEqual(stages, ['delivering', 'delivering']);
+});
+
+test('team upload checks local storage before creation and survives an interrupted first checkpoint', async () => {
+  for (const mode of ['preflight-failure', 'aborted', 'lost-ack']) {
+    const run = { id: 'run-a', status: 'queued' };
+    const log = [];
+    let checkpoints = 0;
+    const ctx = uploadRuntime(async (path, options) => {
+      log.push(path);
+      if (path === '/health') return { protocolVersion: 11 };
+      if (path === '/jobs') {
+        assert.equal(JSON.parse(options.body).requestId, run.id);
+        assert.equal(JSON.parse(options.body).webProvider, mode === 'aborted' ? 'midjourney' : 'chatgpt');
+        return { id: 'a', status: 'uploading' };
+      }
+      if (path === '/jobs/a/input-chunks') return { id: 'a', status: 'uploading' };
+      if (path === '/jobs/a/submit') return { id: 'a', status: 'queued' };
+      throw new Error('unexpected request: ' + path);
+    });
+    Object.assign(ctx, {
+      queue: { running: ['p:t'] }, createTaskScopeKey: () => 'p:t',
+      database: { runs: { get: async () => run } },
+      taskRunRepository: { list: async () => [run] },
+      isTerminalRunStatus: () => false, teamGatewaySettings: async () => {},
+      prepareTaskRequest: async () => ({ images: [{ base64: 'eA==' }] }),
+      scheduleApiRecoveryAlarm: () => {}, updateScheduler: callback => callback(),
+      waitForTeamGatewayJob: async () => ['image'], complete: queue => queue, fail: queue => queue,
+      pendingScopes: new Map(), removeActiveScope: async () => {},
+      finalizeTeamGatewayJob: async () => {}, createTaskNotificationId: () => 'id',
+      chrome: { runtime: { getURL: () => '' }, notifications: { create: async () => {} } },
+      persistAndBroadcast: async m => {
+        if (m.status === 'uploading' && !m.apiJobId) {
+          log.push('preflight');
+          if (mode === 'preflight-failure') throw new Error('storage unavailable');
+        }
+        if (m.status === 'uploading' && m.apiJobId) {
+          log.push('checkpoint');
+          checkpoints++;
+          if (mode === 'lost-ack' || checkpoints > 1) run.providerJobId = m.apiJobId;
+          if (checkpoints === 1) throw Object.assign(new Error('interrupted'), { name: 'AbortError' });
+        }
+        if (m.type !== 'TASK_STATUS') log.push(m.type);
+      },
+    });
+    vm.runInContext(section('async function executeTeamTask(', 'async function executeTask('), ctx);
+    await ctx.executeTeamTask('p', 't', {}, { generationMode: 'team_web', webProvider: mode === 'aborted' ? 'midjourney' : undefined });
+    assert.deepEqual(log, mode === 'preflight-failure'
+      ? ['preflight', 'TASK_ERROR']
+      : ['preflight', '/health', '/jobs', 'checkpoint', ...(mode === 'aborted' ? ['checkpoint'] : []),
+        '/jobs/a/input-chunks', '/jobs/a/submit', 'TASK_RESULT']);
+  }
 });

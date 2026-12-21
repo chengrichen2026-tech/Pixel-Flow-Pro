@@ -420,6 +420,195 @@ var TaskRunRepository = class {
 	}
 };
 //#endregion
+//#region src/storage/bridge-client.ts
+var localMode = typeof chrome !== "undefined" && !!chrome.runtime?.id;
+async function send(action, body, headers = {}) {
+	const reply = await fetch("http://127.0.0.1:43128/storage/" + action, {
+		method: "POST",
+		cache: "no-store",
+		credentials: "omit",
+		redirect: "error",
+		headers: {
+			"X-Pixel-Flow": "storage-v1",
+			...headers
+		},
+		body,
+		signal: AbortSignal.timeout(9e4)
+	});
+	if (!reply.ok) throw new Error((await reply.json()).error || "本地存储访问失败");
+	return reply;
+}
+async function storage(action, input = {}) {
+	return (await send(action, JSON.stringify(input), { "Content-Type": "application/json" })).json();
+}
+async function sha256(bytes) {
+	const hash = await crypto.subtle.digest("SHA-256", bytes);
+	return [...new Uint8Array(hash)].map((n) => n.toString(16).padStart(2, "0")).join("");
+}
+async function sendAsset(asset, group, mode = "upload") {
+	const { blob, id } = asset;
+	const hash = await sha256(await blob.arrayBuffer());
+	if (mode !== "check") {
+		const result = await (await send(mode, blob, {
+			"X-Group": group,
+			"X-Type": blob.type || "application/octet-stream",
+			"X-Sha256": hash
+		})).json();
+		if (result.sha256 !== hash || result.size !== blob.size) throw Error("图片校验失败");
+	}
+	return {
+		id,
+		createdAt: asset.createdAt ?? 0,
+		group,
+		type: blob.type || "application/octet-stream",
+		size: blob.size,
+		sha256: hash
+	};
+}
+async function fetchImage(id) {
+	const reply = await send("image", JSON.stringify({ id }), { "Content-Type": "application/json" });
+	if (reply.headers.get("Content-Type") !== "application/octet-stream") return void 0;
+	const info = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(reply.headers.get("X-Asset-Info")), (c) => c.charCodeAt(0))));
+	const blob = await reply.blob();
+	if (info.id !== id || blob.size !== info.size) throw Error("图片数据不完整");
+	return {
+		...info,
+		blob: blob.slice(0, blob.size, info.type)
+	};
+}
+//#endregion
+//#region src/storage/disk-database.ts
+async function exclusive(update) {
+	return navigator.locks.request("pixel-flow:sqlite-write", async () => {
+		const snapshot = await storage("snapshot");
+		const changes = [];
+		const value = await update({
+			snapshot,
+			changes
+		});
+		if (changes.length) {
+			const commit = {
+				revision: snapshot.revision,
+				requestId: crypto.randomUUID(),
+				changes
+			};
+			let result;
+			try {
+				result = await storage("commit", commit);
+			} catch (error) {
+				if (!(error instanceof TypeError || error instanceof DOMException && error.name === "TimeoutError")) throw error;
+				if (await storage("receipt", { requestId: commit.requestId })) return value;
+				result = await storage("commit", commit);
+			}
+			if (result.mirrorWarning) console.warn("已保存 SQLite，目录索引导出失败");
+		}
+		return value;
+	});
+}
+var DiskTable = class DiskTable {
+	table;
+	session;
+	constructor(table, session) {
+		this.table = table;
+		this.session = session;
+	}
+	async get(id) {
+		if (this.table === "assets") return fetchImage(id);
+		const row = this.session ? this.session.snapshot[this.table].find((r) => r.id === id) : await storage("read", {
+			table: this.table,
+			id
+		});
+		return row ? structuredClone(row) : void 0;
+	}
+	async toArray() {
+		if (this.table === "assets") throw Error("Use the image index for asset listings");
+		return this.session ? structuredClone(this.session.snapshot[this.table]) : storage("read", { table: this.table });
+	}
+	async index() {
+		return this.session ? this.session.snapshot.assets : storage("read", { table: "assets" });
+	}
+	async change(op, id, value) {
+		const stage = async ({ snapshot, changes }) => {
+			const rows = snapshot[this.table], i = rows.findIndex((row) => row.id === id);
+			if (op === "add" && i >= 0) throw Error("A record with this id already exists");
+			if (op === "delete") {
+				if (i >= 0) rows.splice(i, 1);
+				changes.push({
+					table: this.table,
+					op,
+					id
+				});
+			} else {
+				const asset = value;
+				const row = this.table === "assets" ? await sendAsset(asset, asset.group ?? "uploads") : structuredClone(value);
+				if (i >= 0) rows.splice(i, 1);
+				rows.push(row);
+				changes.push({
+					table: this.table,
+					op,
+					value: row
+				});
+			}
+			return id;
+		};
+		return this.session ? stage(this.session) : exclusive(stage);
+	}
+	add(value) {
+		return this.change("add", value.id, value);
+	}
+	put(value) {
+		return this.change("put", value.id, value);
+	}
+	delete(id) {
+		return this.change("delete", id);
+	}
+	async bulkDelete(ids) {
+		if (!ids.length) return;
+		if (!this.session) return exclusive(async (session) => {
+			await new DiskTable(this.table, session).bulkDelete(ids);
+		});
+		for (const id of ids) await this.delete(id);
+	}
+	async bulkGet(ids) {
+		const all = this.table === "assets" ? await this.index() : await this.toArray();
+		const byId = new Map(all.map((a) => [a.id, a]));
+		return ids.map((id) => byId.get(id));
+	}
+	orderBy(key) {
+		return { reverse: () => ({ toArray: async () => (await this.toArray()).sort((a, b) => Number(b[key]) - Number(a[key]) || (a.id < b.id ? 1 : -1)) }) };
+	}
+	where(index) {
+		return { equals: (val) => {
+			const toArray = async () => (await this.toArray()).filter((row) => index === "[projectId+taskId]" ? row.projectId === val[0] && row.taskId === val[1] : row[index] === val);
+			return {
+				toArray,
+				delete: async () => {
+					const rows = await toArray();
+					await this.bulkDelete(rows.map((r) => r.id));
+					return rows.length;
+				}
+			};
+		} };
+	}
+};
+var DiskDatabase = class {
+	projects;
+	runs;
+	assets;
+	constructor(session) {
+		this.projects = new DiskTable("projects", session);
+		this.runs = new DiskTable("runs", session);
+		this.assets = new DiskTable("assets", session);
+	}
+};
+function openDatabase(legacy) {
+	return localMode ? new DiskDatabase() : legacy();
+}
+function writeTransaction(db, tables, fn) {
+	if (db instanceof DiskDatabase) return exclusive((session) => fn(new DiskDatabase(session)));
+	return db.transaction("rw", tables, () => fn(db));
+}
+//#endregion
 //#region node_modules/dexie/import-wrapper-prod.mjs
 var import_dexie_min = /* @__PURE__ */ __toESM((/* @__PURE__ */ __commonJSMin(((exports, module) => {
 	((e, t) => {
@@ -4249,7 +4438,7 @@ var NodeCanvasDatabase = class extends Dexie {
 //#endregion
 //#region src/storage/project-repository.ts
 var newId = (prefix) => `${prefix}-${crypto.randomUUID()}`;
-var ProjectRepository = class {
+var ProjectRepository = class ProjectRepository {
 	database;
 	constructor(database) {
 		this.database = database;
@@ -4282,26 +4471,30 @@ var ProjectRepository = class {
 		});
 	}
 	async mutateProject(projectId, update) {
-		return this.database.transaction("rw", this.database.projects, this.database.assets, async () => {
-			const current = await this.database.projects.get(projectId);
+		return writeTransaction(this.database, [this.database.projects, this.database.assets], async (scope) => {
+			const current = await scope.projects.get(projectId);
 			if (!current) throw new Error("找不到画布项目");
 			const updated = {
 				...await update(structuredClone(current)),
 				updatedAt: Date.now()
 			};
-			await this.database.projects.put(structuredClone(updated));
+			await scope.projects.put(structuredClone(updated));
 			return structuredClone(updated);
 		});
 	}
 	async mutateGenerationState(projectId, update) {
-		return this.database.transaction("rw", this.database.projects, this.database.assets, this.database.runs, async () => {
-			const current = await this.database.projects.get(projectId);
+		return writeTransaction(this.database, [
+			this.database.projects,
+			this.database.assets,
+			this.database.runs
+		], async (scope) => {
+			const current = await scope.projects.get(projectId);
 			if (!current) throw new Error("找不到画布项目");
 			const updated = {
-				...await update(structuredClone(current)),
+				...await update(structuredClone(current), new ProjectRepository(scope), new TaskRunRepository(scope.runs)),
 				updatedAt: Date.now()
 			};
-			await this.database.projects.put(structuredClone(updated));
+			await scope.projects.put(structuredClone(updated));
 			return structuredClone(updated);
 		});
 	}
@@ -4316,6 +4509,7 @@ var ProjectRepository = class {
 		await this.database.assets.add({
 			id,
 			blob,
+			group: "results",
 			createdAt: Date.now()
 		});
 		return id;
@@ -4324,8 +4518,8 @@ var ProjectRepository = class {
 		return (await this.database.assets.get(id))?.blob;
 	}
 	async deleteLocalTask(projectId, taskId) {
-		return this.database.transaction("rw", this.database.projects, this.database.runs, async () => {
-			const project = await this.database.projects.get(projectId);
+		return writeTransaction(this.database, [this.database.projects, this.database.runs], async (scope) => {
+			const project = await scope.projects.get(projectId);
 			if (!project) throw new Error("找不到画布项目");
 			const task = project.graph.nodes.find((node) => node.id === taskId && node.kind === "task");
 			if (!task) throw new Error("找不到任务节点");
@@ -4334,8 +4528,8 @@ var ProjectRepository = class {
 				edges: project.graph.edges.filter((edge) => edge.source !== taskId && edge.target !== taskId)
 			};
 			project.updatedAt = Date.now();
-			await this.database.projects.put(project);
-			await this.database.runs.where("[projectId+taskId]").equals([projectId, taskId]).delete();
+			await scope.projects.put(project);
+			await scope.runs.where("[projectId+taskId]").equals([projectId, taskId]).delete();
 			return {
 				conversationUrl: task.conversationUrl,
 				onlineConversationDeleted: false
@@ -4343,9 +4537,9 @@ var ProjectRepository = class {
 		});
 	}
 	async deleteProject(projectId) {
-		await this.database.transaction("rw", this.database.projects, this.database.runs, async () => {
-			await this.database.projects.delete(projectId);
-			await this.database.runs.where("projectId").equals(projectId).delete();
+		await writeTransaction(this.database, [this.database.projects, this.database.runs], async (scope) => {
+			await scope.projects.delete(projectId);
+			await scope.runs.where("projectId").equals(projectId).delete();
 		});
 	}
 };
@@ -4680,6 +4874,7 @@ async function readMjOriginal(job, index) {
 	for (const extension of [".jpeg", ".png"]) try {
 		const res = await fetch(prefix + extension, {
 			redirect: "error",
+			cache: "no-store",
 			signal: AbortSignal.timeout(12e3)
 		});
 		if (!res.ok) continue;
@@ -5165,6 +5360,30 @@ var TabRegistry = class {
 		if (tab.id !== tabId || !expectedBrowserConversationMatches(tab.url, conversationUrl, provider)) throw new ConversationUnavailableError(provider);
 	}
 	async open(taskId, conversationUrl, provider = "chatgpt") {
+		if (provider === "midjourney") {
+			const mapped = this.taskTabs.get(taskId);
+			const job = concreteBrowserConversationUrl(conversationUrl ?? mapped?.conversationUrl, provider);
+			if (!job && mapped?.tabId !== void 0) {
+				const tab = await this.tabs.get(mapped.tabId).catch(() => void 0);
+				if (tab && this.ownsTab(taskId, mapped.tabId) && expectedBrowserConversationMatches(tab.url, void 0, provider)) {
+					await this.tabs.update(mapped.tabId, { active: true });
+					return {
+						tabId: mapped.tabId,
+						conversationUrl: tab.url
+					};
+				}
+			}
+			const url = job ?? safeBrowserUrl(void 0, provider);
+			const viewer = await this.tabs.create({
+				url,
+				active: true
+			});
+			if (viewer.id === void 0) throw new Error("浏览器没有返回作品标签页编号");
+			return {
+				tabId: viewer.id,
+				conversationUrl: url
+			};
+		}
 		let mapped;
 		try {
 			mapped = await this.ensure(taskId, conversationUrl, provider);
@@ -5379,6 +5598,13 @@ var TEAM_TASKBOX_MEMBER_API_KEY = "W5Ysh99sKX67skczOYN_6eRJ5Yu3Nrpzl2AKEqac9M8";
 var TEAM_TASKBOX_WORKER_API_KEY = "9AZiXJ5bRiyhCP-S3HFXqloHdpnnRNpYpbWCxSs9AHw";
 //#endregion
 //#region src/background/team-gateway-http.ts
+var TeamGatewayUnavailable = class extends Error {
+	retryAfterMs;
+	constructor(message = "无法连接团队生图服务，请检查网络和服务状态", retryAfterMs = 0) {
+		super(message);
+		this.retryAfterMs = retryAfterMs;
+	}
+};
 async function teamGatewaySettings() {
 	const values = await chrome.storage.local.get("pixelFlowTeamMemberToken");
 	const memberToken = typeof values.pixelFlowTeamMemberToken === "string" ? values.pixelFlowTeamMemberToken.trim() : "";
@@ -5393,42 +5619,52 @@ function gatewayErrorMessage(payload) {
 }
 async function teamGatewayRequest(path, options = {}) {
 	const { baseUrl, memberToken } = await teamGatewaySettings();
+	const uploadWrite = options.method === "POST" && /\/(input-chunks|submit)$/.test(path);
 	for (let attempt = 0; attempt < 7; attempt += 1) {
 		let response;
+		let payload;
 		try {
+			const signal = options.signal ?? AbortSignal.timeout(25e3);
 			response = await fetch(`${baseUrl}${path}`, {
 				...options,
+				signal,
 				headers: {
 					Authorization: `Bearer ${TEAM_TASKBOX_MEMBER_API_KEY}`,
 					"X-Pixel-Member-Token": memberToken,
 					...options.headers || {}
 				}
 			});
+			payload = await response.json().catch((error) => {
+				if (response.ok && response.status !== 204) throw error;
+				return {};
+			});
 		} catch {
-			if (attempt < 6) {
-				await new Promise((resolve) => setTimeout(resolve, Math.min(3e4, 1e3 * 2 ** attempt)));
-				continue;
-			}
-			throw new Error("无法连接团队生图服务，请检查网络和服务状态");
+			options.signal?.throwIfAborted();
+			if (uploadWrite || attempt === 6) throw new TeamGatewayUnavailable();
+			await new Promise((resolve) => setTimeout(resolve, Math.min(3e4, 1e3 * 2 ** attempt)));
+			continue;
 		}
-		const payload = await response.json().catch(() => ({}));
 		if (response.ok) return payload;
 		const payloadMessage = gatewayErrorMessage(payload);
 		if (response.status === 429 && /额度/.test(payloadMessage)) throw new Error(payloadMessage);
 		if (response.status === 401) throw new Error(payloadMessage || "成员令牌无效、已停用或已重置");
-		if ((response.status === 429 || [
+		if (response.status === 429 || [
 			502,
 			503,
 			504,
 			522,
 			524
-		].includes(response.status)) && attempt < 6) {
+		].includes(response.status)) {
 			const retryAfterSeconds = Number(response.headers.get("Retry-After"));
 			const retryDelay = Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0 ? retryAfterSeconds * 1e3 : Math.min(3e4, 2e3 * 2 ** attempt);
+			if (uploadWrite || attempt === 6) {
+				const message = response.status === 429 ? "团队生图服务请求过于频繁，自动重试后仍被限流，请稍后再试" : `团队生图服务暂时不可用 (HTTP ${response.status})`;
+				throw new TeamGatewayUnavailable(payloadMessage || message, retryDelay);
+			}
 			await new Promise((resolve) => setTimeout(resolve, retryDelay));
 			continue;
 		}
-		throw new Error(payloadMessage || (response.status === 429 ? "团队生图服务请求过于频繁，自动重试后仍被限流，请稍后再试" : `团队生图网关返回 HTTP ${response.status}`));
+		throw new Error(payloadMessage || `团队生图网关返回 HTTP ${response.status}`);
 	}
 	throw new Error("团队生图服务请求失败");
 }
@@ -5436,7 +5672,7 @@ async function cancelTeamGatewayJob(jobId) {
 	for (let attempt = 0; attempt < 3; attempt += 1) try {
 		return await teamGatewayRequest(`/jobs/${jobId}/cancel`, { method: "POST" });
 	} catch (error) {
-		if ((error instanceof Error ? error.message : String(error)) !== "无法连接团队生图服务，请检查网络和服务状态" || attempt === 2) throw error;
+		if (!(error instanceof TeamGatewayUnavailable) || attempt === 2) throw error;
 		await new Promise((resolve) => setTimeout(resolve, 500 * 2 ** attempt));
 	}
 }
@@ -5632,9 +5868,9 @@ var UpscaleController = class {
 			} finally {
 				bitmap.close();
 			}
-			await this.projects.mutateGenerationState(projectId, async (current) => {
+			await this.projects.mutateGenerationState(projectId, async (current, projects = this.projects, runs = this.runs) => {
 				for (const crop of crops) {
-					const saved = await this.projects.saveAsset(crop.blob);
+					const saved = await projects.saveAsset(crop.blob);
 					const image = images.find((n) => n.kind === "image" && n.assetId === crop.id);
 					if (image?.kind === "image") image.assetId = saved;
 				}
@@ -5773,12 +6009,12 @@ var UpscaleController = class {
 				if (!result) throw new Error(`分块${tile.id}资产不存在`);
 				return result;
 			});
-			await this.projects.mutateGenerationState(projectId, async (current) => {
-				const latest = await this.runs.latest(projectId, parentId);
+			await this.projects.mutateGenerationState(projectId, async (current, projects = this.projects, runs = this.runs) => {
+				const latest = await runs.latest(projectId, parentId);
 				if (!latest || isTerminalRunStatus(latest.status)) return current;
 				if (current.graph.nodes.find((n) => n.id === parentId && n.kind === "task")?.upscale?.token !== config.token) return current;
-				const assetId = await this.projects.saveAsset(blob), replacement = current.graph.nodes.find((n) => n.kind === "result" && n.taskId === parentId && n.id === config.replacementResultId), resultId = replacement?.id || makeId$1("result");
-				const next = await this.runs.advance(latest.id, "completed", { detail: `${plan.width * plan.scale}×${plan.height * plan.scale} · ${plan.tiles.length}块已拼合` });
+				const assetId = await projects.saveAsset(blob), replacement = current.graph.nodes.find((n) => n.kind === "result" && n.taskId === parentId && n.id === config.replacementResultId), resultId = replacement?.id || makeId$1("result");
+				const next = await runs.advance(latest.id, "completed", { detail: `${plan.width * plan.scale}×${plan.height * plan.scale} · ${plan.tiles.length}块已拼合` });
 				const nodes = current.graph.nodes.map((n) => n.id === parentId && n.kind === "task" ? {
 					...n,
 					...projectRunToLegacyTask(next),
@@ -6033,7 +6269,7 @@ function planProjectDeletion(project, latestRuns) {
 }
 //#endregion
 //#region src/background/service-worker.ts
-var database = new NodeCanvasDatabase();
+var database = openDatabase(() => new NodeCanvasDatabase());
 var projectRepository = new ProjectRepository(database);
 var taskRunRepository = new TaskRunRepository(database.runs);
 var upscaleController = new UpscaleController(projectRepository, taskRunRepository, void 0, async (projectId) => broadcast({
@@ -6232,10 +6468,11 @@ async function persistAndBroadcast(message) {
 	}
 	let applied = false;
 	await projectWrites.run(message.projectId, async () => {
-		await projectRepository.mutateGenerationState(message.projectId, async (project) => {
+		await projectRepository.mutateGenerationState(message.projectId, async (project, projectRepository, taskRunRepository) => {
 			const task = project.graph.nodes.find((node) => node.id === message.taskId && node.kind === "task");
 			if (!task) return project;
 			let run = await taskRunRepository.latest(message.projectId, message.taskId);
+			if (message.expectedRunId && (run?.id !== message.expectedRunId || isTerminalRunStatus(run.status))) return project;
 			if (!run) run = await taskRunRepository.start(message.projectId, message.taskId, normalizedGenerationMode(task.generationMode));
 			const status = runEventStatus(message);
 			if (!status || isDuplicateTerminalRunEvent(run.status, status)) return project;
@@ -6461,7 +6698,7 @@ async function refreshOwnedWebTask(key, message, tab) {
 	return browserTaskMessages.get(key) === message && tabRegistry.ownsTab(key, tab.id);
 }
 var mjProbes = /* @__PURE__ */ new Map();
-async function readMjJobPage(recordId, probeOnly = false, slots = void 0) {
+async function readMjJobPage(recordId, probeOnly = false, slots = void 0, retryPartial = void 0) {
 	if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(recordId)) throw Error("无效的作品编号");
 	const url = "https://www.midjourney.com/jobs/" + recordId;
 	const tab = await chrome.tabs.create({
@@ -6472,7 +6709,10 @@ async function readMjJobPage(recordId, probeOnly = false, slots = void 0) {
 	try {
 		await waitForTabReady(tab.id);
 		if (!expectedBrowserConversationMatches((await chrome.tabs.get(tab.id)).url, url, "midjourney")) return;
-		return await (probeOnly ? probeMidjourneyOriginals(recordId, tab.id, slots) : midjourneyImages(recordId, tab.id));
+		if (!probeOnly) return await midjourneyImages(recordId, tab.id);
+		const images = await probeMidjourneyOriginals(recordId, tab.id, slots);
+		if (!images && retryPartial && slots?.size) return await retryPartial(tab.id);
+		return images;
 	} finally {
 		mjReadbacks.delete(tab.id);
 		const live = await chrome.tabs.get(tab.id).catch(() => null);
@@ -6502,22 +6742,49 @@ function checkMjOriginals(key, message, tab) {
 	mjProbes.set(key, probe);
 }
 var mjDownloads = /* @__PURE__ */ new WeakMap();
-function pollMjJob(key, m, ready = false) {
+var MJ_FAST_RETRY_MS = 3e3;
+var MJ_FAST_RETRY_LIMIT = 5;
+function pollMjJob(key, m, trigger = "alarm") {
 	const owns = () => browserTaskMessages.get(key) === m && queue.running.includes(key) && tabRegistry.ownsTab(key, m.tabId) && pinnedMjJob(m);
 	if (!owns()) return;
-	if (mjDownloads.get(m)?.pending) return;
 	const state = mjDownloads.get(m) ?? { slots: /* @__PURE__ */ new Map() };
 	mjDownloads.set(m, state);
+	if (trigger === "ready") state.pageReady = true;
+	if (state.pending) return;
+	const fast = trigger === "retry";
+	const alarm = trigger === "alarm";
 	const now = Date.now();
-	if (!ready && (now - m.submittedAt < 2e4 || now - (m.lastOriginalCheck || 0) < 12e3)) return;
+	if (alarm && (now - m.submittedAt < 2e4 || now - (m.lastOriginalCheck || 0) < 12e3)) return;
+	if (state.timer !== void 0) {
+		clearTimeout(state.timer);
+		state.timer = void 0;
+	}
 	const url = "https://www.midjourney.com/jobs/" + m.recordId;
 	const finish = (body) => handlePageTaskMessage({
 		...m,
 		...body,
 		conversationUrl: url
 	}, { id: m.tabId });
-	m.lastOriginalCheck = now;
+	if (fast) m.mjFastChecks = (m.mjFastChecks || 0) + 1;
+	if (alarm) m.lastOriginalCheck = now;
 	m.originalChecks = (m.originalChecks || 0) + 1;
+	const regularChecks = m.originalChecks - (m.mjFastChecks || 0);
+	const retryBudget = () => (state.pageReady || state.slots.size > 0) && state.slots.size < 4 && (m.mjFastChecks || 0) < MJ_FAST_RETRY_LIMIT && Date.now() - m.submittedAt < 12e5;
+	const canRetry = () => state.creatorAvailable !== false && retryBudget();
+	const retryOnJobPage = async (tabId) => {
+		m.loaded = state.slots.size;
+		while (owns() && retryBudget()) {
+			await new Promise((resolve) => setTimeout(resolve, MJ_FAST_RETRY_MS));
+			if (!owns() || !retryBudget()) return;
+			const tab = await chrome.tabs.get(tabId).catch(() => null);
+			if (!owns() || !tab || !expectedBrowserConversationMatches(tab.url, url, "midjourney")) return;
+			m.mjFastChecks = (m.mjFastChecks || 0) + 1;
+			m.originalChecks++;
+			const images = await probeMidjourneyOriginals(m.recordId, tabId, state.slots);
+			m.loaded = state.slots.size;
+			if (images) return images;
+		}
+	};
 	const attempt = async () => {
 		if (now - m.submittedAt >= 12e5) return finish({
 			type: "TASK_ERROR",
@@ -6527,16 +6794,18 @@ function pollMjJob(key, m, ready = false) {
 			detail: "Midjourney 原图未收齐，可按原作品恢复图片，未重复生成"
 		});
 		let images;
-		if (ready || m.originalChecks === 1 || m.originalChecks % 2 === 1) {
+		const checkFeed = !alarm || regularChecks % 2 === 1;
+		if (checkFeed) {
 			const tab = await chrome.tabs.get(m.tabId).catch(() => null);
-			if (tab && owns() && !ready && m.originalChecks > 1 && shouldRefreshMidjourney(m, tab, now)) try {
+			state.creatorAvailable = !!tab;
+			if (tab && owns() && alarm && regularChecks > 1 && shouldRefreshMidjourney(m, tab, now)) try {
 				if (await refreshOwnedWebTask(key, m, tab) && owns()) await connectStudio(m.tabId, m, true);
 			} catch {
 				m.readbackErrors = (m.readbackErrors || 0) + 1;
 			}
 			if (owns() && tab) images = await probeMidjourneyOriginals(m.recordId, m.tabId, state.slots);
 		}
-		if (!images && owns() && (!state.slots.size || !ready)) images = await readMjJobPage(m.recordId, true, state.slots);
+		if (!images && owns() && !fast && (!checkFeed || !state.slots.size || !canRetry())) images = await readMjJobPage(m.recordId, true, state.slots, state.creatorAvailable === false ? retryOnJobPage : void 0);
 		m.loaded = state.slots.size;
 		if (!owns() || images?.length !== 4 || images.some((i) => !i?.base64 || !/^image\/(png|jpeg|webp)$/.test(i.mimeType))) return;
 		collectingWebImages.add(key);
@@ -6554,6 +6823,11 @@ function pollMjJob(key, m, ready = false) {
 		m.readbackErrors = (m.readbackErrors || 0) + 1;
 	}).finally(() => {
 		state.pending = void 0;
+		if (!owns() || !canRetry()) return;
+		state.timer = setTimeout(() => {
+			state.timer = void 0;
+			pollMjJob(key, m, "retry");
+		}, MJ_FAST_RETRY_MS);
 	});
 }
 async function restartMjComposer(key, m) {
@@ -6711,7 +6985,9 @@ var TEAM_GATEWAY_CHUNK_PACE_MS = 250;
 async function submitTeamGatewayJob(input, existingJobId, onJobCreated) {
 	const health = await teamGatewayRequest("/health");
 	if (input.webProvider && input.webProvider !== "chatgpt" && !(Number(health.protocolVersion) >= 11)) throw new Error("任务箱未升级到协议 v11，已停止提交以免错发到 GPT");
+	await input.assertActive?.();
 	if (Number(health.protocolVersion || 1) < 2) {
+		if (existingJobId) throw new Error("团队任务箱暂不支持续传，已保留原任务");
 		const submitted = await teamGatewayRequest("/jobs", {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
@@ -6737,32 +7013,51 @@ async function submitTeamGatewayJob(input, existingJobId, onJobCreated) {
 			provider: input.provider === "chatgpt_web" ? "chatgpt_web" : "codex_cloud"
 		})
 	});
+	if (!submitted?.id) throw new Error("团队任务箱未返回任务编号");
 	await onJobCreated?.(submitted.id);
-	try {
-		for (let imageIndex = 0; imageIndex < images.length; imageIndex += 1) {
-			const image = images[imageIndex];
-			const totalChunks = Math.max(1, Math.ceil(image.base64.length / TEAM_GATEWAY_CHUNK_CHARACTERS));
-			for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
-				await teamGatewayRequest(`/jobs/${submitted.id}/input-chunks`, {
-					method: "POST",
-					headers: { "Content-Type": "application/json" },
-					body: JSON.stringify({
-						imageIndex,
-						chunkIndex,
-						totalChunks,
-						name: image.name,
-						mimeType: image.mimeType,
-						base64: image.base64.slice(chunkIndex * TEAM_GATEWAY_CHUNK_CHARACTERS, (chunkIndex + 1) * TEAM_GATEWAY_CHUNK_CHARACTERS)
-					})
-				});
-				if (chunkIndex + 1 < totalChunks) await new Promise((resolveWait) => setTimeout(resolveWait, TEAM_GATEWAY_CHUNK_PACE_MS));
+	if (submitted.status && submitted.status !== "uploading") return submitted;
+	const jobId = submitted.id;
+	async function writeInput(endpoint, options) {
+		for (let attempt = 0;; attempt += 1) {
+			await input.assertActive?.();
+			try {
+				const response = await teamGatewayRequest(`/jobs/${jobId}/${endpoint}`, options);
+				if (endpoint === "input-chunks") return;
+				if (response?.id === jobId && response.status !== "uploading") return response;
+				throw new TeamGatewayUnavailable("未收到团队任务提交回执");
+			} catch (error) {
+				if (!(error instanceof TeamGatewayUnavailable)) throw error;
+				await input.onReconnect?.();
+				const delay = Math.max(error.retryAfterMs, Math.min(3e4, 1e3 * 2 ** attempt));
+				await new Promise((resolve) => setTimeout(resolve, delay));
+				const remote = await readTeamGatewayJob(jobId, input.assertActive);
+				await input.assertActive?.();
+				if (remote.status !== "uploading") return remote;
+				if (attempt >= 6) throw new Error(`团队任务上传中断，已保留原任务：${error.message}`);
 			}
 		}
-		return await teamGatewayRequest(`/jobs/${submitted.id}/submit`, { method: "POST" });
-	} catch (error) {
-		teamGatewayRequest(`/jobs/${submitted.id}`, { method: "DELETE" }).catch(() => {});
-		throw error;
 	}
+	for (let imageIndex = 0; imageIndex < images.length; imageIndex += 1) {
+		const image = images[imageIndex];
+		const totalChunks = Math.max(1, Math.ceil(image.base64.length / TEAM_GATEWAY_CHUNK_CHARACTERS));
+		for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+			const remote = await writeInput("input-chunks", {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					imageIndex,
+					chunkIndex,
+					totalChunks,
+					name: image.name,
+					mimeType: image.mimeType,
+					base64: image.base64.slice(chunkIndex * TEAM_GATEWAY_CHUNK_CHARACTERS, (chunkIndex + 1) * TEAM_GATEWAY_CHUNK_CHARACTERS)
+				})
+			});
+			if (remote) return remote;
+			if (chunkIndex + 1 < totalChunks) await new Promise((resolve) => setTimeout(resolve, TEAM_GATEWAY_CHUNK_PACE_MS));
+		}
+	}
+	return writeInput("submit", { method: "POST" });
 }
 async function downloadTeamGatewayImages(job) {
 	return singleFlight(teamResultDownloads, job.id, () => downloadTeamGatewayImagesOnce(job));
@@ -7280,16 +7575,19 @@ async function finalizeTeamGatewayJob(jobId, images) {
 	await teamGatewayRequest(`/jobs/${jobId}/acknowledge`, { method: "POST" });
 	teamResultDownloads.delete(jobId);
 }
-async function waitForTeamGatewayJob(jobId, onProgress) {
+async function waitForTeamGatewayJob(jobId, onProgress, currentStatus = "submitted", assertActive) {
 	let lastDetail;
 	while (true) {
+		await assertActive?.();
 		const job = await readTeamGatewayJob(jobId, async () => {
+			await assertActive?.();
 			const reconnectDetail = "团队服务暂时不可达，正在自动重连";
 			if (reconnectDetail !== lastDetail) {
 				lastDetail = reconnectDetail;
-				await onProgress?.(reconnectDetail, "submitted");
+				await onProgress?.(reconnectDetail, currentStatus);
 			}
 		});
+		await assertActive?.();
 		if (job.status === "completed") {
 			await onProgress?.("图片已生成，正在写回画布", "delivering");
 			return downloadTeamGatewayImages(job);
@@ -7299,6 +7597,7 @@ async function waitForTeamGatewayJob(jobId, onProgress) {
 		const generated = Boolean(job.generatedAt || job.generated_at);
 		const detail = job.detail || (job.status === "queued" ? "等待团队执行机接单" : generated ? "图片已生成，正在回传结果" : "团队执行机处理中");
 		const runStatus = job.status === "uploading" ? "uploading" : job.status === "queued" ? "submitted" : generated || /回传|写回/.test(detail) ? "delivering" : "generating";
+		currentStatus = runStatus;
 		if (detail !== lastDetail) {
 			lastDetail = detail;
 			await onProgress?.(detail, runStatus);
@@ -7308,11 +7607,16 @@ async function waitForTeamGatewayJob(jobId, onProgress) {
 }
 async function readTeamGatewayJob(jobId, onReconnect) {
 	while (true) try {
-		return await teamGatewayRequest(`/jobs/${jobId}`);
+		const job = await teamGatewayRequest(`/jobs/${jobId}`);
+		if (!job?.status || job.id && job.id !== jobId) throw new Error("团队任务状态回执无效");
+		return {
+			...job,
+			id: jobId
+		};
 	} catch (error) {
-		if ((error instanceof Error ? error.message : String(error)) !== "无法连接团队生图服务，请检查网关地址、网络和服务状态") throw error;
+		if (!(error instanceof TeamGatewayUnavailable)) throw error;
 		await onReconnect?.(error);
-		await new Promise((resolve) => setTimeout(resolve, 2e3));
+		await new Promise((resolve) => setTimeout(resolve, Math.max(2e3, error.retryAfterMs)));
 	}
 }
 async function recoverTeamTaskResult(projectId, taskId, requestedJobId) {
@@ -7453,19 +7757,32 @@ async function executeApiTask(projectId, taskId, project, task) {
 }
 async function executeTeamTask(projectId, taskId, project, task) {
 	const key = createTaskScopeKey(projectId, taskId);
+	let expectedRunId;
+	const isCurrent = async () => {
+		if (!queue.running.includes(key)) return false;
+		const record = await database.runs.get(expectedRunId);
+		return Boolean(record && !isTerminalRunStatus(record.status));
+	};
+	const report = (message) => persistAndBroadcast({
+		...message,
+		expectedRunId
+	});
 	try {
-		await teamGatewaySettings();
-		const request = await prepareTaskRequest(project, taskId, task);
 		const runs = await taskRunRepository.list(projectId, taskId);
 		const run = runs.at(-1);
 		if (!run || isTerminalRunStatus(run.status)) throw new Error("找不到可恢复的团队任务运行");
+		expectedRunId = run.id;
+		await teamGatewaySettings();
 		const previousRun = runs.at(-2);
 		const submissionRunId = previousRun?.detail === "Invalid task run transition: sending -> uploading" ? previousRun.id : run.id;
+		const assertActive = async () => {
+			if (!await isCurrent()) throw new Error("团队任务已停止");
+		};
 		let jobId = task.apiJobId;
 		let resumeUpload = false;
 		if (jobId && run.status === "uploading") {
-			resumeUpload = (await readTeamGatewayJob(jobId)).status === "uploading";
-			if (!resumeUpload) await persistAndBroadcast({
+			resumeUpload = (await readTeamGatewayJob(jobId, assertActive)).status === "uploading";
+			if (!resumeUpload) await report({
 				type: "TASK_STATUS",
 				projectId,
 				taskId,
@@ -7476,13 +7793,15 @@ async function executeTeamTask(projectId, taskId, project, task) {
 			});
 		}
 		if (!jobId || resumeUpload) {
-			if (!jobId) await persistAndBroadcast({
+			const request = await prepareTaskRequest(project, taskId, task);
+			if (!jobId) await report({
 				type: "TASK_STATUS",
 				projectId,
 				taskId,
-				status: "sending",
-				detail: void 0
+				status: request.images.length ? "uploading" : "sending",
+				detail: request.images.length ? "正在准备上传参考图" : void 0
 			});
+			scheduleApiRecoveryAlarm();
 			jobId = (await submitTeamGatewayJob({
 				requestId: submissionRunId,
 				...request,
@@ -7490,21 +7809,50 @@ async function executeTeamTask(projectId, taskId, project, task) {
 					webProvider: asWebProvider(task.webProvider),
 					prompt: task.prompt
 				} : {},
+				assertActive,
+				onReconnect: async () => {
+					await assertActive();
+					await report({
+						type: "TASK_STATUS",
+						projectId,
+						taskId,
+						status: "uploading",
+						runStatus: "uploading",
+						detail: "上传回执中断，正在核对原任务并续传",
+						apiJobId: jobId
+					});
+				},
 				imageModel: task.teamImageModel === "sunburst" ? "sunburst" : "flare",
 				provider: task.generationMode === "team_web" ? "chatgpt_web" : "codex_cloud"
 			}, jobId, async (createdJobId) => {
 				jobId = createdJobId;
-				await persistAndBroadcast({
-					type: "TASK_STATUS",
-					projectId,
-					taskId,
-					status: "uploading",
-					runStatus: "uploading",
-					detail: "云端任务已创建，正在上传输入",
-					apiJobId: createdJobId
-				});
+				for (let attempt = 0;; attempt++) {
+					await assertActive();
+					try {
+						await report({
+							type: "TASK_STATUS",
+							projectId,
+							taskId,
+							status: "uploading",
+							runStatus: "uploading",
+							detail: "云端任务已创建，正在上传输入",
+							apiJobId: createdJobId
+						});
+						return;
+					} catch (error) {
+						const stored = await database.runs.get(expectedRunId);
+						if (!stored || isTerminalRunStatus(stored.status)) throw error;
+						if (stored.providerJobId === createdJobId) return;
+						if (stored.providerJobId || attempt >= 2 || ![
+							"AbortError",
+							"TransactionInactiveError",
+							"UnknownError"
+						].includes(error?.name)) throw error;
+						await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+					}
+				}
 			})).id;
-			await persistAndBroadcast({
+			await report({
 				type: "TASK_STATUS",
 				projectId,
 				taskId,
@@ -7515,7 +7863,8 @@ async function executeTeamTask(projectId, taskId, project, task) {
 			});
 		}
 		scheduleApiRecoveryAlarm();
-		const images = await waitForTeamGatewayJob(jobId, (detail, runStatus) => persistAndBroadcast({
+		const initialStatus = ["generating", "delivering"].includes(run.status) ? run.status : "submitted";
+		const images = await waitForTeamGatewayJob(jobId, (detail, runStatus) => report({
 			type: "TASK_STATUS",
 			projectId,
 			taskId,
@@ -7523,10 +7872,10 @@ async function executeTeamTask(projectId, taskId, project, task) {
 			runStatus,
 			detail,
 			apiJobId: jobId
-		}));
+		}), initialStatus, assertActive);
 		if (!await updateScheduler(async () => {
-			if (!queue.running.includes(key)) return false;
-			await persistAndBroadcast({
+			if (!await isCurrent()) return false;
+			await report({
 				type: "TASK_RESULT",
 				projectId,
 				taskId,
@@ -7547,13 +7896,13 @@ async function executeTeamTask(projectId, taskId, project, task) {
 		});
 	} catch (error) {
 		if (!await updateScheduler(async () => {
-			if (!queue.running.includes(key)) return false;
+			if (!queue.running.includes(key) || expectedRunId && !await isCurrent()) return false;
 			queue = fail(queue, key, "team_error");
 			pendingScopes.delete(key);
 			await removeActiveScope(key);
 			return true;
 		})) return;
-		await persistAndBroadcast({
+		await report({
 			type: "TASK_ERROR",
 			projectId,
 			taskId,
@@ -8284,6 +8633,9 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 			chrome.windows.getLastFocused().catch(() => null)
 		]).then(([settings, team, , window]) => sendResponse({
 			version: 38,
+			mjIndependentViewer: true,
+			mjFastRetryMs: MJ_FAST_RETRY_MS,
+			mjFastRetryLimit: MJ_FAST_RETRY_LIMIT,
 			canvasActive: sender.tab?.active,
 			canvasWindowSelected: window?.id === sender.tab?.windowId,
 			memberConfigured: Boolean(team),
@@ -8302,6 +8654,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 				collecting: collectingWebImages.has(key),
 				mjStage: m.mjStage,
 				composerRestarts: m.mjAttempt,
+				mjFastChecks: m.mjFastChecks,
 				readbackErrors: m.readbackErrors,
 				startedAt: m.startedAt,
 				submittedAt: m.submittedAt,
@@ -8329,7 +8682,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 		if (!active || !isStudio(active.browserProvider) || !tabRegistry.ownsTab(key, sender.tab?.id) || !active.recordId || active.studioRun !== raw.studioRun || raw.recordId !== active.recordId) return false;
 		if (active.mjAttempt !== void 0) {
 			if (active.mjAttempt !== raw.mjAttempt || !pinnedMjJob(active)) return false;
-			pollMjJob(key, active, true);
+			pollMjJob(key, active, "ready");
 			sendResponse({ accepted: true });
 			return true;
 		}

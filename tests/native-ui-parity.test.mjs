@@ -91,11 +91,10 @@ test("native node chrome matches legacy measured dimensions", async () => {
   const styles = await readFile(new URL("src/styles.css", root), "utf8");
   assert.match(styles, /\.react-flow__panel\.react-flow__minimap\{left:12px;bottom:58px;width:148px;height:84px/);
   assert.match(styles, /\.react-flow__panel\.react-flow__controls\{left:12px;bottom:14px/);
-  assert.match(styles, /\.task-card\{width:360px;min-height:243px\}/);
-  assert.match(styles, /\.task-card header\{height:38px/);
-  assert.match(styles, /\.task-inputs\{height:82px/);
-  assert.match(styles, /\.task-card>textarea\{height:64px;min-height:64px;/);
-  assert.match(styles, /\.task-card footer\{height:44px;/);
+  const card = await readFile(new URL("src/generation-ui.css", root), "utf8");
+  assert.match(card, /\.task-card\[data-task-type\] \{[^}]*width: 380px;/);
+  assert.match(card, /\.task-composer \.task-prompt \{[^}]*min-height: 72px;[^}]*resize: vertical;/);
+  assert.doesNotMatch(styles, /\.task-card\s*\{/);
   assert.match(app, /<NodeResizer/);
   assert.match(app, /keepAspectRatio/);
   assert.match(app, /width:n\.width\?\?320,height:n\.height\?\?320/);
@@ -107,16 +106,16 @@ test("native node chrome matches legacy measured dimensions", async () => {
 
 test("connected task images render ordered thumbnails including container items", async () => {
   const app = await readFile(new URL("src/App.tsx", root), "utf8");
-  const styles = await readFile(new URL("src/styles.css", root), "utf8");
+  const styles = await readFile(new URL("src/generation-ui.css", root), "utf8");
   assert.match(app, /function taskInputPreviews/);
   assert.match(app, /task\.inputEdgeOrder\.map/);
   assert.match(app, /source\?\.kind==='image_container'/);
   assert.match(app, /className="task-input-thumbnails"/);
   assert.match(app, /<figcaption>图\{index\+1\}<\/figcaption>/);
   assert.match(app, /className="task-batch-summary"/);
-  assert.match(styles, /\.task-inputs\{height:auto;min-height:82px/);
-  assert.match(styles, /\.task-input-thumbnails figcaption\{/);
-  assert.match(styles, /\.task-batch-summary\{display:block/);
+  assert.match(styles, /\.task-input-thumbnails \{[^}]*overflow-x: auto/);
+  assert.match(styles, /\.task-input-thumbnails figcaption \{/);
+  assert.match(styles, /\.task-batch-summary \{ display: block/);
   assert.match(app, /`生成结果\$\{Math\.max\(0,resultIndex\)\+1\}`/);
   assert.match(app, /<label className="media-node__label">\{libraryName\}<\/label>/);
 });

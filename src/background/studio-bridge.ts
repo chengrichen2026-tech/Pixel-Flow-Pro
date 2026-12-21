@@ -136,7 +136,8 @@ export async function readMjOriginal(job:string,index:number) {
   const prefix="https://cdn.midjourney.com/"+job+"/0_"+index;
   for (const extension of [".jpeg",".png"]) {
     try {
-      const res=await fetch(prefix+extension,{redirect:"error",signal:AbortSignal.timeout(12000)});
+      // An original that was missing seconds ago can now be available.
+      const res=await fetch(prefix+extension,{redirect:"error",cache:"no-store",signal:AbortSignal.timeout(12000)});
       if (!res.ok) continue;
       const blob=await res.blob();
       if (!/^image\/(jpeg|png|webp)$/.test(blob.type)||!blob.size||blob.size>32*1024*1024) continue;

@@ -14,3 +14,11 @@ artifacts/
 *.gptcanvas.json
 scripts/build-feishu-product-library-import.mjs
 scripts/build-feishu-prompt-library-import.mjs
+
+# Personal storage always lives outside the program tree.
+/data/
+/backups/
+/.pixel-flow-import/
+*.db
+*.db-wal
+*.db-shm

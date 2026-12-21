@@ -3,7 +3,7 @@ import Dexie, { type Table } from "dexie";
 import type { TaskRunRecord } from "./task-run-repository.ts";
 import type { Project } from "../types.ts";
 
-export type AssetRecord = { id: string; blob: Blob; createdAt: number };
+export type AssetRecord = { id: string; blob: Blob; createdAt: number; group?: "results" };
 
 export class NodeCanvasDatabase extends Dexie {
   projects!: Table<Project, string>;

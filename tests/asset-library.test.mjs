@@ -90,3 +90,22 @@ test("solid input edges retain the disconnect action", async () => {
   assert.match(source,/edge\.kind === "output"/);
   assert.match(source,/button\.dataset\.action = "edge-disconnect"/);
 });
+
+test("an empty prompt library distinguishes first use from a filter with no matches", async () => {
+  const [source]=await readSources();
+  for(const fn of ["promptList","promptUsageList"]) {
+    const body=source.split("function "+fn+"(")[1].split("function ")[0];
+    assert.match(body,/library\.prompts\.length/);
+    assert.match(body,/没有符合当前筛选的提示词/);
+    assert.match(body,/还没有提示词/);
+  }
+});
+
+test("an open library follows other tabs without resetting the current view", async()=>{
+  const [source]=await readSources();
+  const listener=source.split('window.addEventListener("pixel-flow:library-updated"')[1].split('  function renderPanel()')[0];
+  assert.match(listener,/renderedLibrary === storage\(\)\.libraryText\(\)/);
+  assert.match(listener,/renderPanel\(\)/);
+  assert.match(listener,/content\.scrollTop = scrollTop/);
+  assert.doesNotMatch(listener,/openPanel\(|openProjectGallery\(/);
+});

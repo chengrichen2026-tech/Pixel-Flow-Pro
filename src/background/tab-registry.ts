@@ -112,6 +112,23 @@ export class TabRegistry {
   }
 
   async open(taskId: string, conversationUrl?: string, provider: BrowserProvider = "chatgpt"): Promise<{ tabId: number; conversationUrl: string }> {
+    // The execution tab ID is also the poller's ownership token, even after
+    // Chrome closes that tab. Never assign a viewer to the same task key.
+    if (provider === "midjourney") {
+      const mapped = this.taskTabs.get(taskId);
+      const job = concreteBrowserConversationUrl(conversationUrl ?? mapped?.conversationUrl, provider);
+      if (!job && mapped?.tabId !== undefined) {
+        const tab = await this.tabs.get(mapped.tabId).catch(() => undefined);
+        if (tab && this.ownsTab(taskId, mapped.tabId) && expectedBrowserConversationMatches(tab.url, undefined, provider)) {
+          await this.tabs.update(mapped.tabId, { active: true });
+          return { tabId: mapped.tabId, conversationUrl: tab.url! };
+        }
+      }
+      const url = job ?? safeBrowserUrl(undefined, provider);
+      const viewer = await this.tabs.create({ url, active: true });
+      if (viewer.id === undefined) throw new Error("浏览器没有返回作品标签页编号");
+      return { tabId: viewer.id, conversationUrl: url };
+    }
     let mapped;
     try {
       mapped = await this.ensure(taskId, conversationUrl, provider);

@@ -35,8 +35,8 @@ export class UpscaleController {
           children.push({id:childId,kind:'task',name:`${parent.name} · ${tile.id}`,prompt:upscalePrompt(tile,config.scale),position:parent.position,inputEdgeOrder:[edgeId],runCount:0,status:'queued',hidden:true,aspectRatio:'1:1',generationMode:parent.generationMode,teamImageModel:parent.teamImageModel,apiImageModel:parent.apiImageModel,upscaleParentId:taskId,upscaleToken:token});
         }
       }finally{bitmap.close();}
-      await this.projects.mutateGenerationState(projectId,async current=>{
-        for(const crop of crops){const saved=await this.projects.saveAsset(crop.blob);const image=images.find(n=>n.kind==='image'&&n.assetId===crop.id);if(image?.kind==='image')image.assetId=saved;}
+      await this.projects.mutateGenerationState(projectId,async (current, projects=this.projects, runs=this.runs)=>{
+        for(const crop of crops){const saved=await projects.saveAsset(crop.blob);const image=images.find(n=>n.kind==='image'&&n.assetId===crop.id);if(image?.kind==='image')image.assetId=saved;}
         return {...current,graph:{nodes:current.graph.nodes.map(n=>n.id===taskId&&n.kind==='task'?{...n,upscale:{scale:config.scale,plan,sourceAssetId:source.assetId,token}}:n).concat(images,children),edges:[...current.graph.edges,...newEdges]}};
       });
       taskIds=children.map(c=>c.id);
@@ -85,13 +85,13 @@ export class UpscaleController {
       await this.projects.mutateProject(projectId,current=>({...current,graph:{...current.graph,nodes:current.graph.nodes.map(n=>n.id===parentId?{...n,...projectRunToLegacyTask(delivering)}:n)}}));
       await this.notify(projectId);
       const blob=await this.images.merge(plan,source,async tile=>{const result=await this.projects.loadAsset(tile.resultAssetId!);if(!result)throw new Error(`分块${tile.id}资产不存在`);return result;});
-      await this.projects.mutateGenerationState(projectId,async current=>{
-        const latest=await this.runs.latest(projectId,parentId);
+      await this.projects.mutateGenerationState(projectId,async (current, projects=this.projects, runs=this.runs)=>{
+        const latest=await runs.latest(projectId,parentId);
         if(!latest||isTerminalRunStatus(latest.status))return current;
         const currentParent=current.graph.nodes.find((n):n is TaskNode=>n.id===parentId&&n.kind==='task');
         if(currentParent?.upscale?.token!==config.token)return current;
-        const assetId=await this.projects.saveAsset(blob),replacement=current.graph.nodes.find(n=>n.kind==='result'&&n.taskId===parentId&&n.id===config.replacementResultId),resultId=replacement?.id||makeId('result');
-        const next=await this.runs.advance(latest.id,'completed',{detail:`${plan.width*plan.scale}×${plan.height*plan.scale} · ${plan.tiles.length}块已拼合`});
+        const assetId=await projects.saveAsset(blob),replacement=current.graph.nodes.find(n=>n.kind==='result'&&n.taskId===parentId&&n.id===config.replacementResultId),resultId=replacement?.id||makeId('result');
+        const next=await runs.advance(latest.id,'completed',{detail:`${plan.width*plan.scale}×${plan.height*plan.scale} · ${plan.tiles.length}块已拼合`});
         const nodes=current.graph.nodes.map(n=>n.id===parentId&&n.kind==='task'?{...n,...projectRunToLegacyTask(next),runCount:n.runCount+1,upscale:{...n.upscale!,replacementResultId:undefined}}:n.id===replacement?.id?{...n,assetId}:n);
         if(!replacement)nodes.push({id:resultId,kind:'result',assetId,taskId:parentId,title:`放大结果 ${plan.scale}×`,position:{x:parent.position.x+560,y:parent.position.y}});
         return {...current,graph:{nodes,edges:replacement?current.graph.edges:[...current.graph.edges,{id:makeId('edge'),source:parentId,target:resultId,kind:'output'}]}};

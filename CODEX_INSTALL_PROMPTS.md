@@ -14,11 +14,11 @@ https://github.com/chengrichen2026-tech/Pixel-Flow-Pro.git
 
 请依次完成：
 
-1. 检查 Git、Node.js 20+、npm 和 Codex。缺少 Node.js 时打开 Node.js 官方 LTS 下载页，让我安装完成后继续。
+1. 检查 Git、Node.js 24、npm 和 Codex。缺少 Node.js 时打开 Node.js 官方 LTS 下载页，让我安装完成后继续。
 2. 把仓库克隆到 `~/Documents/Pixel-Flow-Pro`。目录已存在时先检查未提交修改，不要覆盖个人文件。
 3. 进入项目目录执行 `npm install`、`npm test`、`npm run check`、`npm run build`。任何一步失败都停止并告诉我原因。
 4. 执行 `npm run api-worker:install`，读取 `http://127.0.0.1:43129/health`，确认 API Worker 真实健康。
-5. 执行 `npm run bridge:install` 和 `npm run bridge:status`，读取 `http://127.0.0.1:43128/health`。Bridge 只能监听 `127.0.0.1`。
+5. 先按《本地数据与迁移.md》加载扩展并执行 pair 命令绑定当前扩展 ID，执行 `npm run bridge:install` 和 `npm run bridge:status`，读取 `http://127.0.0.1:43128/health`。Bridge 只能监听 `127.0.0.1`。
 6. 备份并保留 `~/.codex/config.toml` 的已有内容，添加或更新且只保留一份：
 
 [mcp_servers.pixel-flow]
@@ -30,7 +30,7 @@ args = ["Pixel-Flow-Pro 中 tools/pixel-flow-mcp/server.mjs 的真实绝对路�
 8. 不要替我登录账号，也不要让我在聊天里发密码或 API Key。ChatGPT 登录、验证码和 Pixel Flow API Key 由我自己输入。
 9. 做一次无费用验收：新建临时画布和一个不运行的任务，读取确认存在，撤销并确认消失，最后删除临时画布。不得调用生图接口。
 
-最后简洁报告安装目录、扩展、API Worker、Bridge、MCP、需要我手动完成的步骤，以及是否需要新开 Codex 任务。不能用“应该成功”代替真实命令输出和状态回读。
+首次启动按本地数据与迁移说明完成初始化或迁移并重载扩展。最后简洁报告安装目录、扩展、API Worker、Bridge、MCP、需要我手动完成的步骤，以及是否需要新开 Codex 任务。不能用“应该成功”代替真实命令输出和状态回读。
 ```
 
 ## Windows 10/11：发送给 Codex
@@ -43,11 +43,11 @@ https://github.com/chengrichen2026-tech/Pixel-Flow-Pro.git
 
 请依次完成：
 
-1. 检查 Git、Node.js 20+、npm 和 Codex。缺少 Node.js 时打开 Node.js 官方 LTS 下载页，让我安装完成后继续。
+1. 检查 Git、Node.js 24、npm 和 Codex。缺少 Node.js 时打开 Node.js 官方 LTS 下载页，让我安装完成后继续。
 2. 把仓库克隆到 `%USERPROFILE%\Documents\Pixel-Flow-Pro`。目录已存在时先检查未提交修改，不要覆盖个人文件。
 3. 进入项目目录执行 `npm install`、`npm test`、`npm run check`、`npm run build`。任何一步失败都停止并告诉我原因。
 4. 执行 `npm run api-worker:install:windows`，读取 `http://127.0.0.1:43129/health`，确认 API Worker 真实健康。
-5. 为 `tools\pixel-flow-bridge\daemon.mjs` 创建当前 Windows 用户的登录自启项，使用 Node 真实绝对路径、项目真实工作目录并隐藏后台运行。启动后读取 `http://127.0.0.1:43128/health`。Bridge 只能监听 `127.0.0.1`。
+5. 先按《本地数据与迁移.md》加载扩展并执行 pair 命令绑定当前扩展 ID，为 `tools\pixel-flow-bridge\daemon.mjs` 创建当前 Windows 用户的登录自启项，使用 Node 真实绝对路径、项目真实工作目录并隐藏后台运行。启动后读取 `http://127.0.0.1:43128/health`。Bridge 只能监听 `127.0.0.1`。
 6. 备份并保留 `%USERPROFILE%\.codex\config.toml` 的已有内容，添加或更新且只保留一份：
 
 [mcp_servers.pixel-flow]
@@ -59,7 +59,7 @@ args = ["Pixel-Flow-Pro 中 tools/pixel-flow-mcp/server.mjs 的真实绝对路�
 8. 不要替我登录账号，也不要让我在聊天里发密码或 API Key。ChatGPT 登录、验证码和 Pixel Flow API Key 由我自己输入。
 9. 做一次无费用验收：新建临时画布和一个不运行的任务，读取确认存在，撤销并确认消失，最后删除临时画布。不得调用生图接口。
 
-最后简洁报告安装目录、扩展、API Worker、Bridge、MCP、需要我手动完成的步骤，以及是否需要新开 Codex 任务。不能用“应该成功”代替真实命令输出和状态回读。
+首次启动按本地数据与迁移说明完成初始化或迁移并重载扩展。最后简洁报告安装目录、扩展、API Worker、Bridge、MCP、需要我手动完成的步骤，以及是否需要新开 Codex 任务。不能用“应该成功”代替真实命令输出和状态回读。
 ```
 
 ## 安装后的第一句验证指令

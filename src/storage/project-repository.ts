@@ -1,3 +1,5 @@
+import { writeTransaction } from "./disk-database";
+import { TaskRunRepository } from "./task-run-repository";
 import type { Project, TaskNode } from "../types.ts";
 import type { NodeCanvasDatabase } from "./database.ts";
 
@@ -36,21 +38,21 @@ export class ProjectRepository {
   }
 
   async mutateProject(projectId: string, update: (project: Project) => Project | Promise<Project>): Promise<Project> {
-    return this.database.transaction("rw", this.database.projects, this.database.assets, async () => {
-      const current = await this.database.projects.get(projectId);
+    return writeTransaction(this.database, [this.database.projects, this.database.assets], async scope => {
+      const current = await scope.projects.get(projectId);
       if (!current) throw new Error("找不到画布项目");
       const updated = { ...await update(structuredClone(current)), updatedAt: Date.now() };
-      await this.database.projects.put(structuredClone(updated));
+      await scope.projects.put(structuredClone(updated));
       return structuredClone(updated);
     });
   }
 
-  async mutateGenerationState(projectId: string, update: (project: Project) => Project | Promise<Project>): Promise<Project> {
-    return this.database.transaction("rw", this.database.projects, this.database.assets, this.database.runs, async () => {
-      const current = await this.database.projects.get(projectId);
+  async mutateGenerationState(projectId: string, update: (project: Project, projects: ProjectRepository, runs: TaskRunRepository) => Project | Promise<Project>): Promise<Project> {
+    return writeTransaction(this.database, [this.database.projects, this.database.assets, this.database.runs], async scope => {
+      const current = await scope.projects.get(projectId);
       if (!current) throw new Error("找不到画布项目");
-      const updated = { ...await update(structuredClone(current)), updatedAt: Date.now() };
-      await this.database.projects.put(structuredClone(updated));
+      const updated = { ...await update(structuredClone(current), new ProjectRepository(scope), new TaskRunRepository(scope.runs)), updatedAt: Date.now() };
+      await scope.projects.put(structuredClone(updated));
       return structuredClone(updated);
     });
   }
@@ -61,7 +63,7 @@ export class ProjectRepository {
 
   async saveAsset(blob: Blob): Promise<string> {
     const id = newId("asset");
-    await this.database.assets.add({ id, blob, createdAt: Date.now() });
+    await this.database.assets.add({ id, blob, group: "results", createdAt: Date.now() });
     return id;
   }
 
@@ -70,8 +72,8 @@ export class ProjectRepository {
   }
 
   async deleteLocalTask(projectId: string, taskId: string): Promise<{ conversationUrl?: string; onlineConversationDeleted: false }> {
-    return this.database.transaction("rw", this.database.projects, this.database.runs, async () => {
-      const project = await this.database.projects.get(projectId);
+    return writeTransaction(this.database, [this.database.projects, this.database.runs], async scope => {
+      const project = await scope.projects.get(projectId);
       if (!project) throw new Error("找不到画布项目");
       const task = project.graph.nodes.find((node): node is TaskNode => node.id === taskId && node.kind === "task");
       if (!task) throw new Error("找不到任务节点");
@@ -80,16 +82,16 @@ export class ProjectRepository {
         edges: project.graph.edges.filter(edge => edge.source !== taskId && edge.target !== taskId)
       };
       project.updatedAt = Date.now();
-      await this.database.projects.put(project);
-      await this.database.runs.where("[projectId+taskId]").equals([projectId, taskId]).delete();
+      await scope.projects.put(project);
+      await scope.runs.where("[projectId+taskId]").equals([projectId, taskId]).delete();
       return { conversationUrl: task.conversationUrl, onlineConversationDeleted: false };
     });
   }
 
   async deleteProject(projectId: string): Promise<void> {
-    await this.database.transaction("rw", this.database.projects, this.database.runs, async () => {
-      await this.database.projects.delete(projectId);
-      await this.database.runs.where("projectId").equals(projectId).delete();
+    await writeTransaction(this.database, [this.database.projects, this.database.runs], async scope => {
+      await scope.projects.delete(projectId);
+      await scope.runs.where("projectId").equals(projectId).delete();
     });
   }
 }

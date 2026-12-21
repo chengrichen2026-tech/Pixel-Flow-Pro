@@ -1,6 +1,15 @@
 import { legacyTaskStatusToRunStatus, type RunStatus } from "./task-run.ts";
 import type { ApiImageModel, GenerationMode, TeamImageModel, WebProvider } from "../types.ts";
 
+const taskRatios: readonly string[] = ["auto", "1:1", "3:4", "16:9", "4:3", "9:16", "2:3", "3:2", "21:9"];
+
+export function taskRatioOptions(current?: string): readonly string[] {
+  // Keep a saved ratio from the command API (e.g. 4:5) visible until the user changes it.
+  return current && /^\d+:\d+$/.test(current) && !taskRatios.includes(current)
+    ? [...taskRatios, current]
+    : taskRatios;
+}
+
 export type GenerationProvider = "gpt_web" | "team_cloud" | "api";
 export type GptWebLocation = "local" | "team";
 export const webLabels = {chatgpt: "GPT", gemini: "Gemini", jimeng: "即梦", midjourney: "Midjourney"} as const;

@@ -1,8 +1,10 @@
+import { openDatabase } from "./storage/disk-database";
+import type { Group } from "./storage/bridge-client";
 import Dexie, { type EntityTable } from "dexie";
 import type { Project } from "./types";
 import type { TaskRunRecord } from "./storage/task-run-repository";
 
-export type AssetRecord = { id: string; blob: Blob; createdAt: number };
+export type AssetRecord = { id: string; blob: Blob; createdAt: number; group?: Group };
 type RunRecord = Partial<TaskRunRecord> & { id: string; projectId: string; taskId: string; startedAt: number };
 
 export class PixelFlowDatabase extends Dexie {
@@ -18,5 +20,5 @@ export class PixelFlowDatabase extends Dexie {
   }
 }
 
-export const db = new PixelFlowDatabase();
+export const db = openDatabase(() => new PixelFlowDatabase());
 export const id = (prefix: string) => `${prefix}-${crypto.randomUUID()}`;

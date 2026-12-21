@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { taskRatioOptions } from "../src/domain/generation-ui.ts";
+import { appendAspectRatioPrompt } from "../src/domain/aspect-ratio.ts";
+import { sizeForRatio } from "../public/api-client.js";
 
 const root = new URL("../", import.meta.url);
 
@@ -133,13 +136,53 @@ test("generation settings stay usable in short browser viewports", async () => {
   assert.match(styles, /\.api-settings footer\{[^}]*flex:0 0 auto/);
 });
 
-test("task cards implement the selected soft-section visual direction", async () => {
+test("task card places format in the header and connected previews above the prompt", async () => {
+  const app = await readFile(new URL("src/App.tsx", root), "utf8");
+  const card = app.slice(app.indexOf("function TaskCard("), app.indexOf("function MediaCard("));
+  const header = card.match(/<header[\s\S]*?<\/header>/)[0];
+  assert.match(header, /title=\{n.name\}/);
+  assert.match(header, /className="task-format nodrag nopan"[\s\S]*aria-label="图像比例"/);
+  assert.doesNotMatch(header, /task-status|aria-label="生图模式"/);
+  assert.doesNotMatch(card, /已连接 \$\{inputs\}/);
+  assert.match(card, /className="task-input-thumbnails"[\s\S]*<TaskPrompt node=\{n\}[\s\S]*aria-label="生图模式"/);
+  assert.match(card, /className="run run-button"[\s\S]*active\?statusText:runLabel/);
+  for (const name of ["图像比例", "放大倍数", "生图模式"]) {
+    const select = card.split('<select aria-label="' + name + '"')[1];
+    assert.match(select.split("onChange")[0], /disabled=\{active\}/);
+  }
+  assert.match(card, /<footer[\s\S]*role="switch"[\s\S]*className="run run-button"/);
+});
+
+test("retry, recovery and run actions can wrap without clipping the task footer", async () => {
   const styles = await readFile(new URL("src/generation-ui.css", root), "utf8");
-  assert.match(styles, /\.task-card \{[\s\S]*?border-radius: 16px;[\s\S]*?box-shadow: 0 12px 30px/);
-  assert.match(styles, /\.task-card header \.generation-mode select \{[\s\S]*?border-color: #a98dff;[\s\S]*?box-shadow: 0 0 0 2px/);
-  assert.match(styles, /\.task-card \.task-status\[data-status="completed"\] \{[\s\S]*?background: #eaf7ef;/);
-  assert.match(styles, /\.task-card\.status-completed,[\s\S]*?\.task-card\.status-canceled \{\s*border-color: #dde1e8;/);
-  assert.match(styles, /\.task-card \.task-inputs \{[\s\S]*?background: #fbfaff;/);
-  assert.match(styles, /\.task-card > \.task-prompt \{[\s\S]*?background: #f8f9fb;/);
-  assert.match(styles, /\.task-card footer \{[\s\S]*?background: #fbfbfc;/);
+  for (const selector of [".task-card__toolbar", ".task-actions"]) {
+    const declarations = styles.split(selector + " {").at(-1).split("}")[0];
+    assert.match(declarations, /flex-wrap: wrap/);
+    assert.doesNotMatch(declarations, /\bheight:|overflow: hidden/);
+  }
+  assert.match(styles, /\.task-card :is\(button,select\):focus-visible/);
+  assert.match(styles, /\.task-composer:focus-within/);
+});
+
+test("compact task ratios match the menu order, prompt instructions and API dimensions", async () => {
+  const options = ["auto", "1:1", "3:4", "16:9", "4:3", "9:16", "2:3", "3:2", "21:9"];
+  const app = await readFile(new URL("src/App.tsx", root), "utf8");
+  assert.match(app, /taskRatioOptions\(n.aspectRatio\)\.map[\s\S]*?value=\{ratio\}>\{ratio==='auto'\?'智能':ratio\}/);
+  assert.deepEqual(taskRatioOptions(), options);
+  for (const ratio of options.slice(1)) {
+    assert.deepEqual(taskRatioOptions(ratio), options);
+    assert.ok(appendAspectRatioPrompt("test", ratio).includes(ratio));
+    const [width, height] = sizeForRatio(ratio).split("x").map(Number);
+    const [x, y] = ratio.split(":").map(Number);
+    assert.equal(width * y, height * x);
+  }
+  assert.deepEqual(taskRatioOptions("4:5"), [...options, "4:5"]);
+  assert.deepEqual(taskRatioOptions("auto"), options);
+});
+
+test("progress and team location use violet while the selected model stays dark", async () => {
+  const css = await readFile(new URL("src/generation-ui.css", root), "utf8");
+  assert.match(css, /\.status-detail\.is-progress \{[^}]*var\(--accent-soft\)/);
+  assert.match(css, /\.web-location\[aria-checked="true"\] \{[^}]*var\(--accent-soft\)/);
+  assert.match(css, /\.task-segmented-toggle button\.is-active[^{]*\{[^}]*background: #2a2d32;/);
 });

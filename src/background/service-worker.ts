@@ -22,6 +22,7 @@ import { createTaskNotificationId, notificationIdToCanvasUrl } from "./notificat
 import { isTerminalRunStatus } from "../domain/task-run";
 import { isDuplicateTerminalRunEvent, projectRunToLegacyTask, resolveTaskRuntime, runEventPatch, runEventStatus } from "../domain/run-projection";
 import { TaskRunRepository } from "../storage/task-run-repository";
+import { openDatabase } from "../storage/disk-database";
 import { NodeCanvasDatabase } from "../storage/database";
 import { ProjectRepository } from "../storage/project-repository";
 import { KeyedSerialQueue } from "./keyed-serial-queue";
@@ -39,14 +40,14 @@ import { TaskTabGrouper } from "./task-tab-grouper";
 import { ConversationUnavailableError, TabRegistry, createWebTaskTab } from "./tab-registry";
 import { prepareSilentTab, validSilentWait } from "./silent-web";
 import { apiWorkerRequest, waitForApiWorkerJob } from "./api-worker-client";
-import { cancelTeamGatewayJob, teamGatewayRequest, teamGatewayResultRequest, teamGatewaySettings } from "./team-gateway-http";
+import { TeamGatewayUnavailable, cancelTeamGatewayJob, teamGatewayRequest, teamGatewayResultRequest, teamGatewaySettings } from "./team-gateway-http";
 import { TEAM_TASKBOX_BASE_URL, TEAM_TASKBOX_WORKER_API_KEY } from "../team-taskbox-config";
 import { UpscaleController } from "./upscale-controller";
 import { validateUpscaleTile } from "../domain/image-upscale";
 import { applyTaskMessage, getTaskInputs } from "./generation-projector";
 import { planProjectDeletion } from "../domain/project-deletion";
 
-var database = new NodeCanvasDatabase();
+var database = openDatabase(() => new NodeCanvasDatabase());
 var projectRepository = new ProjectRepository(database);
 var taskRunRepository = new TaskRunRepository(database.runs);
 const upscaleController = new UpscaleController(projectRepository, taskRunRepository, undefined, async(projectId)=>broadcast({type:"TASK_STATUS",projectId,persisted:true}));
@@ -221,10 +222,11 @@ async function persistAndBroadcast(message) {
   }
   let applied = false;
   await projectWrites.run(message.projectId, async () => {
-    await projectRepository.mutateGenerationState(message.projectId, async (project) => {
+    await projectRepository.mutateGenerationState(message.projectId, async (project, projectRepository, taskRunRepository) => {
       const task = project.graph.nodes.find((node) => node.id === message.taskId && node.kind === "task");
       if (!task) return project;
       let run = await taskRunRepository.latest(message.projectId, message.taskId);
+      if (message.expectedRunId && (run?.id !== message.expectedRunId || isTerminalRunStatus(run.status))) return project;
       if (!run) run = await taskRunRepository.start(message.projectId, message.taskId, normalizedGenerationMode(task.generationMode));
       const status = runEventStatus(message);
       if (!status || isDuplicateTerminalRunEvent(run.status, status)) return project;
@@ -441,7 +443,7 @@ async function refreshOwnedWebTask(key,message,tab) {
   return browserTaskMessages.get(key)===message && tabRegistry.ownsTab(key,tab.id);
 }
 const mjProbes=new Map();
-async function readMjJobPage(recordId,probeOnly=false,slots=undefined) {
+async function readMjJobPage(recordId,probeOnly=false,slots=undefined,retryPartial=undefined) {
   if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(recordId)) throw Error("无效的作品编号");
   const url="https://www.midjourney.com/jobs/"+recordId;
   const tab=await chrome.tabs.create({url, active:false});
@@ -450,7 +452,10 @@ async function readMjJobPage(recordId,probeOnly=false,slots=undefined) {
     await waitForTabReady(tab.id);
     const live=await chrome.tabs.get(tab.id);
     if (!expectedBrowserConversationMatches(live.url,url,"midjourney")) return;
-    return await (probeOnly?probeMidjourneyOriginals(recordId,tab.id,slots):midjourneyImages(recordId,tab.id));
+    if (!probeOnly) return await midjourneyImages(recordId,tab.id);
+    const images=await probeMidjourneyOriginals(recordId,tab.id,slots);
+    if (!images && retryPartial && slots?.size) return await retryPartial(tab.id);
+    return images;
   } finally {
     mjReadbacks.delete(tab.id);
     const live=await chrome.tabs.get(tab.id).catch(()=>null);
@@ -480,19 +485,52 @@ function checkMjOriginals(key,message,tab) {
 // Original bytes stay in memory only. The saved job ID is sufficient to
 // resume after worker suspension, even when the Create document is gone.
 const mjDownloads=new WeakMap();
-function pollMjJob(key,m,ready=false) {
+const MJ_FAST_RETRY_MS=3000;
+const MJ_FAST_RETRY_LIMIT=5;
+function pollMjJob(key,m,trigger="alarm") {
   const owns=()=>browserTaskMessages.get(key)===m && queue.running.includes(key) &&
     tabRegistry.ownsTab(key,m.tabId) && pinnedMjJob(m);
   if (!owns()) return;
-  if (mjDownloads.get(m)?.pending) return;
   const state=mjDownloads.get(m) ?? {slots:new Map()};
   mjDownloads.set(m,state);
+  // The page sends its final-grid signal only once. It can arrive during a probe.
+  if (trigger==="ready") state.pageReady=true;
+  if (state.pending) return;
+  const fast=trigger==="retry";
+  const alarm=trigger==="alarm";
   const now=Date.now();
-  if (!ready && (now-m.submittedAt<20000 || now-(m.lastOriginalCheck||0)<12000)) return;
+  if (alarm && (now-m.submittedAt<20000 || now-(m.lastOriginalCheck||0)<12000)) return;
+  if (state.timer!==undefined) {
+    clearTimeout(state.timer);
+    state.timer=undefined;
+  }
   const url="https://www.midjourney.com/jobs/"+m.recordId;
   const finish=body=>handlePageTaskMessage({...m,...body,conversationUrl:url},{id:m.tabId});
-  m.lastOriginalCheck=now;
+  if (fast) m.mjFastChecks=(m.mjFastChecks||0)+1;
+  if (alarm) m.lastOriginalCheck=now;
   m.originalChecks=(m.originalChecks||0)+1;
+  // Fast checks must not shift the alarm or change its feed/job-page rotation.
+  const regularChecks=m.originalChecks-(m.mjFastChecks||0);
+  const retryBudget=()=>(state.pageReady || state.slots.size>0) &&
+    state.slots.size<4 && (m.mjFastChecks||0)<MJ_FAST_RETRY_LIMIT &&
+    Date.now()-m.submittedAt<20*60000;
+  const canRetry=()=>state.creatorAvailable!==false && retryBudget();
+  // When the original Create tab is gone, keep this single read-only job
+  // page alive for the same bounded retries. It never becomes the owner.
+  const retryOnJobPage=async tabId=>{
+    m.loaded=state.slots.size;
+    while (owns() && retryBudget()) {
+      await new Promise(resolve=>setTimeout(resolve,MJ_FAST_RETRY_MS));
+      if (!owns() || !retryBudget()) return;
+      const tab=await chrome.tabs.get(tabId).catch(()=>null);
+      if (!owns() || !tab || !expectedBrowserConversationMatches(tab.url,url,"midjourney")) return;
+      m.mjFastChecks=(m.mjFastChecks||0)+1;
+      m.originalChecks++;
+      const images=await probeMidjourneyOriginals(m.recordId,tabId,state.slots);
+      m.loaded=state.slots.size;
+      if (images) return images;
+    }
+  };
   const attempt=async()=>{
     if (now-m.submittedAt>=20*60000) {
       return finish({type:"TASK_ERROR",reason:"studio_interrupted",recovery:true,mjReadbackTimeout:true,
@@ -501,17 +539,21 @@ function pollMjJob(key,m,ready=false) {
     // The job page and the Create feed can have different CDN access.
     // After two misses refresh only the owned feed, never the submission.
     let images;
-    if (ready || m.originalChecks===1 || m.originalChecks%2===1) {
+    const checkFeed=!alarm || regularChecks%2===1;
+    if (checkFeed) {
       const tab=await chrome.tabs.get(m.tabId).catch(()=>null);
-      if (tab && owns() && !ready && m.originalChecks>1 && shouldRefreshMidjourney(m,tab,now)) {
+      state.creatorAvailable=!!tab;
+      if (tab && owns() && alarm && regularChecks>1 && shouldRefreshMidjourney(m,tab,now)) {
         try {
           if (await refreshOwnedWebTask(key,m,tab) && owns()) await connectStudio(m.tabId,m,true);
         } catch { m.readbackErrors=(m.readbackErrors||0)+1; }
       }
       if (owns() && tab) images=await probeMidjourneyOriginals(m.recordId,m.tabId,state.slots);
     }
-    if (!images && owns() && (!state.slots.size || !ready))
-      images=await readMjJobPage(m.recordId,true,state.slots);
+    // A partial batch can usually be finished on the same tab. Reserve new
+    // job tabs for regular recovery or a creator that has already closed.
+    if (!images && owns() && !fast && (!checkFeed || !state.slots.size || !canRetry()))
+      images=await readMjJobPage(m.recordId,true,state.slots,state.creatorAvailable===false?retryOnJobPage:undefined);
     m.loaded=state.slots.size;
     if (!owns() || images?.length!==4 || images.some(i=>!i?.base64 || !/^image\/(png|jpeg|webp)$/.test(i.mimeType))) return;
     collectingWebImages.add(key);
@@ -519,7 +561,14 @@ function pollMjJob(key,m,ready=false) {
     finally { collectingWebImages.delete(key); }
   };
   state.pending=attempt().catch(()=>{m.readbackErrors=(m.readbackErrors||0)+1;})
-    .finally(()=>{state.pending=undefined;});
+    .finally(()=>{
+      state.pending=undefined;
+      if (!owns() || !canRetry()) return;
+      state.timer=setTimeout(()=>{
+        state.timer=undefined;
+        pollMjJob(key,m,"retry");
+      },MJ_FAST_RETRY_MS);
+    });
 }
 
 // Replace an unclaimed local composer once. The new epoch is durable before
@@ -660,7 +709,9 @@ async function submitTeamGatewayJob(input, existingJobId, onJobCreated) {
   if (input.webProvider && input.webProvider !== "chatgpt" && !(Number(health.protocolVersion) >= 11)) {
     throw new Error("任务箱未升级到协议 v11，已停止提交以免错发到 GPT");
   }
+  await input.assertActive?.();
   if (Number(health.protocolVersion || 1) < 2) {
+    if (existingJobId) throw new Error("团队任务箱暂不支持续传，已保留原任务");
     const submitted = await teamGatewayRequest("/jobs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -690,32 +741,53 @@ async function submitTeamGatewayJob(input, existingJobId, onJobCreated) {
         provider: input.provider === "chatgpt_web" ? "chatgpt_web" : "codex_cloud"
       })
   });
+  if (!submitted?.id) throw new Error("团队任务箱未返回任务编号");
   await onJobCreated?.(submitted.id);
-  try {
-    for (let imageIndex = 0; imageIndex < images.length; imageIndex += 1) {
-      const image = images[imageIndex];
-      const totalChunks = Math.max(1, Math.ceil(image.base64.length / TEAM_GATEWAY_CHUNK_CHARACTERS));
-      for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
-        await teamGatewayRequest(`/jobs/${submitted.id}/input-chunks`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            imageIndex,
-            chunkIndex,
-            totalChunks,
-            name: image.name,
-            mimeType: image.mimeType,
-            base64: image.base64.slice(chunkIndex * TEAM_GATEWAY_CHUNK_CHARACTERS, (chunkIndex + 1) * TEAM_GATEWAY_CHUNK_CHARACTERS)
-          })
-        });
-        if (chunkIndex + 1 < totalChunks) await new Promise((resolveWait) => setTimeout(resolveWait, TEAM_GATEWAY_CHUNK_PACE_MS));
+  // A retried creation can return the original job after it has already queued.
+  if (submitted.status && submitted.status !== "uploading") return submitted;
+  const jobId = submitted.id;
+  async function writeInput(endpoint, options) {
+    for (let attempt = 0; ; attempt += 1) {
+      await input.assertActive?.();
+      try {
+        const response = await teamGatewayRequest(`/jobs/${jobId}/${endpoint}`, options);
+        if (endpoint === "input-chunks") return;
+        if (response?.id === jobId && response.status !== "uploading") return response;
+        // Even a successful HTTP response may be missing its submit receipt.
+        throw new TeamGatewayUnavailable("未收到团队任务提交回执");
+      } catch (error) {
+        if (!(error instanceof TeamGatewayUnavailable)) throw error;
+        await input.onReconnect?.();
+        const delay = Math.max(error.retryAfterMs, Math.min(30_000, 1000 * 2 ** attempt));
+        await new Promise(resolve => setTimeout(resolve, delay));
+        const remote = await readTeamGatewayJob(jobId, input.assertActive);
+        await input.assertActive?.();
+        if (remote.status !== "uploading") return remote;
+        if (attempt >= 6) throw new Error(`团队任务上传中断，已保留原任务：${error.message}`);
       }
     }
-    return await teamGatewayRequest(`/jobs/${submitted.id}/submit`, { method: "POST" });
-  } catch (error) {
-    void teamGatewayRequest(`/jobs/${submitted.id}`, { method: "DELETE" }).catch(() => {});
-    throw error;
   }
+  for (let imageIndex = 0; imageIndex < images.length; imageIndex += 1) {
+    const image = images[imageIndex];
+    const totalChunks = Math.max(1, Math.ceil(image.base64.length / TEAM_GATEWAY_CHUNK_CHARACTERS));
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const remote = await writeInput("input-chunks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageIndex,
+          chunkIndex,
+          totalChunks,
+          name: image.name,
+          mimeType: image.mimeType,
+          base64: image.base64.slice(chunkIndex * TEAM_GATEWAY_CHUNK_CHARACTERS, (chunkIndex + 1) * TEAM_GATEWAY_CHUNK_CHARACTERS)
+        })
+      });
+      if (remote) return remote;
+      if (chunkIndex + 1 < totalChunks) await new Promise(resolve => setTimeout(resolve, TEAM_GATEWAY_CHUNK_PACE_MS));
+    }
+  }
+  return writeInput("submit", { method: "POST" });
 }
 async function downloadTeamGatewayImages(job) {
   return singleFlight(teamResultDownloads, job.id, () => downloadTeamGatewayImagesOnce(job));
@@ -1188,13 +1260,16 @@ async function finalizeTeamGatewayJob(jobId, images) {
   await teamGatewayRequest(`/jobs/${jobId}/acknowledge`, { method: "POST" });
   teamResultDownloads.delete(jobId);
 }
-async function waitForTeamGatewayJob(jobId, onProgress) {
+async function waitForTeamGatewayJob(jobId, onProgress, currentStatus = "submitted", assertActive) {
   let lastDetail;
   while (true) {
+    await assertActive?.();
     const job = await readTeamGatewayJob(jobId, async () => {
+      await assertActive?.();
       const reconnectDetail = "团队服务暂时不可达，正在自动重连";
-      if (reconnectDetail !== lastDetail) { lastDetail = reconnectDetail; await onProgress?.(reconnectDetail, "submitted"); }
+      if (reconnectDetail !== lastDetail) { lastDetail = reconnectDetail; await onProgress?.(reconnectDetail, currentStatus); }
     });
+    await assertActive?.();
     if (job.status === "completed") {
       await onProgress?.("图片已生成，正在写回画布", "delivering");
       return downloadTeamGatewayImages(job);
@@ -1204,6 +1279,7 @@ async function waitForTeamGatewayJob(jobId, onProgress) {
     const generated = Boolean(job.generatedAt || job.generated_at);
     const detail = job.detail || (job.status === "queued" ? "等待团队执行机接单" : generated ? "图片已生成，正在回传结果" : "团队执行机处理中");
     const runStatus = job.status === "uploading" ? "uploading" : job.status === "queued" ? "submitted" : generated || /回传|写回/.test(detail) ? "delivering" : "generating";
+    currentStatus = runStatus;
     if (detail !== lastDetail) { lastDetail = detail; await onProgress?.(detail, runStatus); }
     await new Promise((resolve) => setTimeout(resolve, 2e3));
   }
@@ -1211,12 +1287,13 @@ async function waitForTeamGatewayJob(jobId, onProgress) {
 async function readTeamGatewayJob(jobId, onReconnect) {
   while (true) {
     try {
-      return await teamGatewayRequest(`/jobs/${jobId}`);
+      const job = await teamGatewayRequest(`/jobs/${jobId}`);
+      if (!job?.status || (job.id && job.id !== jobId)) throw new Error("团队任务状态回执无效");
+      return { ...job, id: jobId };
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      if (detail !== "无法连接团队生图服务，请检查网关地址、网络和服务状态") throw error;
+      if (!(error instanceof TeamGatewayUnavailable)) throw error;
       await onReconnect?.(error);
-      await new Promise((resolve) => setTimeout(resolve, 2e3));
+      await new Promise(resolve => setTimeout(resolve, Math.max(2000, error.retryAfterMs)));
     }
   }
 }
@@ -1328,25 +1405,43 @@ async function executeApiTask(projectId, taskId, project, task) {
 }
 async function executeTeamTask(projectId, taskId, project, task) {
   const key = createTaskScopeKey(projectId, taskId);
+  let expectedRunId;
+  const isCurrent = async () => {
+    if (!queue.running.includes(key)) return false;
+    const record = await database.runs.get(expectedRunId);
+    return Boolean(record && !isTerminalRunStatus(record.status));
+  };
+  const report = message => persistAndBroadcast({ ...message, expectedRunId });
   try {
-    await teamGatewaySettings();
-    const request = await prepareTaskRequest(project, taskId, task);
     const runs = await taskRunRepository.list(projectId, taskId);
     const run = runs.at(-1);
     if (!run || isTerminalRunStatus(run.status)) throw new Error("找不到可恢复的团队任务运行");
+    expectedRunId = run.id;
+    await teamGatewaySettings();
     const previousRun = runs.at(-2);
     const submissionRunId = previousRun?.detail === "Invalid task run transition: sending -> uploading" ? previousRun.id : run.id;
+    const assertActive = async () => {
+      if (!await isCurrent()) throw new Error("团队任务已停止");
+    };
     let jobId = task.apiJobId;
     let resumeUpload = false;
     if (jobId && run.status === "uploading") {
-      const remoteJob = await readTeamGatewayJob(jobId);
+      const remoteJob = await readTeamGatewayJob(jobId, assertActive);
       resumeUpload = remoteJob.status === "uploading";
       if (!resumeUpload) {
-        await persistAndBroadcast({ type: "TASK_STATUS", projectId, taskId, status: "generating", runStatus: "submitted", detail: "云端任务已提交，正在恢复进度", apiJobId: jobId });
+        await report({ type: "TASK_STATUS", projectId, taskId, status: "generating", runStatus: "submitted", detail: "云端任务已提交，正在恢复进度", apiJobId: jobId });
       }
     }
     if (!jobId || resumeUpload) {
-      if (!jobId) await persistAndBroadcast({ type: "TASK_STATUS", projectId, taskId, status: "sending", detail: void 0 });
+      const request = await prepareTaskRequest(project, taskId, task);
+      // Persist the upload phase before the remote job exists. A local transition
+      // failure must not strand a new job with no input chunks.
+      if (!jobId) await report({
+        type: "TASK_STATUS", projectId, taskId,
+        status: request.images.length ? "uploading" : "sending",
+        detail: request.images.length ? "正在准备上传参考图" : void 0
+      });
+      scheduleApiRecoveryAlarm();
       const submitted = await submitTeamGatewayJob({
         // TaskRun IDs are globally unique and stable across reload recovery. Keeping
         // this key compact avoids exceeding the taskbox's 128-character limit for
@@ -1354,28 +1449,45 @@ async function executeTeamTask(projectId, taskId, project, task) {
         requestId: submissionRunId,
         ...request,
         ...(task.generationMode === "team_web" ? {webProvider:asWebProvider(task.webProvider),prompt:task.prompt} : {}),
+        assertActive,
+        onReconnect: async () => {
+          await assertActive();
+          await report({ type: "TASK_STATUS", projectId, taskId, status: "uploading", runStatus: "uploading", detail: "上传回执中断，正在核对原任务并续传", apiJobId: jobId });
+        },
         imageModel: task.teamImageModel === "sunburst" ? "sunburst" : "flare",
         provider: task.generationMode === "team_web" ? "chatgpt_web" : "codex_cloud",
       }, jobId, async (createdJobId) => {
         jobId = createdJobId;
-        await persistAndBroadcast({
-          type: "TASK_STATUS",
-          projectId,
-          taskId,
-          status: "uploading",
-          runStatus: "uploading",
-          detail: "云端任务已创建，正在上传输入",
-          apiJobId: createdJobId
-        });
+        // A local transaction can abort after POST /jobs. Retry only this
+        // checkpoint, never job creation. Read back before retrying a lost ack.
+        for (let attempt = 0; ; attempt++) {
+          await assertActive();
+          try {
+            await report({
+              type: "TASK_STATUS", projectId, taskId,
+              status: "uploading", runStatus: "uploading",
+              detail: "云端任务已创建，正在上传输入",
+              apiJobId: createdJobId
+            });
+            return;
+          } catch (error) {
+            const stored = await database.runs.get(expectedRunId);
+            if (!stored || isTerminalRunStatus(stored.status)) throw error;
+            if (stored.providerJobId === createdJobId) return;
+            if (stored.providerJobId || attempt >= 2 || !["AbortError", "TransactionInactiveError", "UnknownError"].includes(error?.name)) throw error;
+            await new Promise(resolve => setTimeout(resolve, 250 * 2 ** attempt));
+          }
+        }
       });
       jobId = submitted.id;
-      await persistAndBroadcast({ type: "TASK_STATUS", projectId, taskId, status: "generating", runStatus: "submitted", detail: "任务已提交，等待执行机接单", apiJobId: jobId });
+      await report({ type: "TASK_STATUS", projectId, taskId, status: "generating", runStatus: "submitted", detail: "任务已提交，等待执行机接单", apiJobId: jobId });
     }
     scheduleApiRecoveryAlarm();
-    const images = await waitForTeamGatewayJob(jobId, (detail, runStatus) => persistAndBroadcast({ type: "TASK_STATUS", projectId, taskId, status: "generating", runStatus, detail, apiJobId: jobId }));
+    const initialStatus = ["generating", "delivering"].includes(run.status) ? run.status : "submitted";
+    const images = await waitForTeamGatewayJob(jobId, (detail, runStatus) => report({ type: "TASK_STATUS", projectId, taskId, status: "generating", runStatus, detail, apiJobId: jobId }), initialStatus, assertActive);
     const handled = await updateScheduler(async () => {
-      if (!queue.running.includes(key)) return false;
-      await persistAndBroadcast({ type: "TASK_RESULT", projectId, taskId, images, responseText: "" });
+      if (!await isCurrent()) return false;
+      await report({ type: "TASK_RESULT", projectId, taskId, images, responseText: "" });
       queue = complete(queue, key);
       pendingScopes.delete(key);
       await removeActiveScope(key);
@@ -1391,14 +1503,14 @@ async function executeTeamTask(projectId, taskId, project, task) {
     });
   } catch (error) {
     const handled = await updateScheduler(async () => {
-      if (!queue.running.includes(key)) return false;
+      if (!queue.running.includes(key) || (expectedRunId && !await isCurrent())) return false;
       queue = fail(queue, key, "team_error");
       pendingScopes.delete(key);
       await removeActiveScope(key);
       return true;
     });
     if (!handled) return;
-    await persistAndBroadcast({
+    await report({
       type: "TASK_ERROR",
       projectId,
       taskId,
@@ -2043,11 +2155,12 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
   }
   if (raw?.type === "WEB_IMG_STATUS" && sender.url?.startsWith(chrome.runtime.getURL("index.html"))) {
     void Promise.all([teamWebWorkerSettings(),teamGatewaySettings().catch(()=>null),schedulerReady,chrome.windows.getLastFocused().catch(()=>null)]).then(([settings,team,,window])=>sendResponse({
-      version: 38, canvasActive:sender.tab?.active, canvasWindowSelected:window?.id===sender.tab?.windowId, memberConfigured:Boolean(team), paired:Boolean(settings.deviceToken&&settings.workerId),
+      version: 38, mjIndependentViewer:true, mjFastRetryMs:MJ_FAST_RETRY_MS, mjFastRetryLimit:MJ_FAST_RETRY_LIMIT,
+      canvasActive:sender.tab?.active, canvasWindowSelected:window?.id===sender.tab?.windowId, memberConfigured:Boolean(team), paired:Boolean(settings.deviceToken&&settings.workerId),
       webTaskActivations,
       webProgress:[...browserTaskMessages.entries()].filter(([,m])=>["jimeng","midjourney","gemini"].includes(m.browserProvider)).map(([key,m])=>({
         provider:m.browserProvider,taskId:m.taskId,phase:m.phase,recordFound:!!m.recordId,refreshes:m.feedRefreshCount||0,collecting:collectingWebImages.has(key),
-        mjStage:m.mjStage,composerRestarts:m.mjAttempt,readbackErrors:m.readbackErrors,startedAt:m.startedAt,submittedAt:m.submittedAt,
+        mjStage:m.mjStage,composerRestarts:m.mjAttempt,mjFastChecks:m.mjFastChecks,readbackErrors:m.readbackErrors,startedAt:m.startedAt,submittedAt:m.submittedAt,
         backgroundChecks:m.backgroundChecks||0,lastCheck:m.lastCheck,workspace:m.recoveryWorkspace,loaded:m.loaded,expectedCount:m.expectedCount,cards:m.cards,downloadMethod:m.downloadMethod,originalChecks:m.originalChecks
       })),
       enabled:settings.enabled, platforms:settings.platforms, webJobs:activeTeamWebJobs.size,
@@ -2062,7 +2175,7 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
         !active.recordId || active.studioRun!==raw.studioRun || raw.recordId!==active.recordId) return false;
     if (active.mjAttempt!==undefined) {
       if (active.mjAttempt!==raw.mjAttempt || !pinnedMjJob(active)) return false;
-      pollMjJob(key,active,true);
+      pollMjJob(key,active,"ready");
       // Acknowledge the page signal only. Completion still requires TASK_RESULT.
       sendResponse({accepted:true});
       return true;

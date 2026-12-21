@@ -274,7 +274,7 @@ test("Pinned MJ recovery survives a closed creator, coalesces signals and ignore
   const poll=vm.runInNewContext(code+"\npollMjJob",scope);
   const images=[0,1,2,3].map(i=>({base64:"img"+i,mimeType:"image/png"}));
   const tick=()=>new Promise(resolve=>setImmediate(resolve));
-  poll("k",m);poll("k",m,true);await tick();assert.equal(reads,1);
+  poll("k",m);poll("k",m,"ready");await tick();assert.equal(reads,1);
   complete(undefined);await tick();assert.equal(results.length,0);
   now+=30000;poll("k",m);complete(images);await tick();
   assert.equal(results.length,1);assert.equal(results[0].conversationUrl,pinned.conversationUrl);
@@ -282,6 +282,118 @@ test("Pinned MJ recovery survives a closed creator, coalesces signals and ignore
   now+=30000;poll("k",m);await tick();messages.delete("k");complete(images);await tick();
   assert.equal(results.length,1);
 });
+function mjPollingFixture() {
+  const source=readFileSync(new URL("../src/background/service-worker.ts",import.meta.url),"utf8");
+  const code=source.slice(source.indexOf("const mjDownloads="),source.indexOf("async function restartMjComposer("));
+  const m={...pinned},messages=new Map([["k",m]]),calls=[],results=[],timers=new Map();
+  const available=new Set([0,1,2]);
+  let now=m.submittedAt+30000, nextId=0, pages=0;
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  const scope={pinnedMjJob,queue:{running:["k"]},browserTaskMessages:messages,collectingWebImages:new Set(),
+    Date:{now:()=>now},tabRegistry:{ownsTab:()=>true},chrome:{tabs:{get:async()=>({id:m.tabId})}},
+    setTimeout(fn,ms){timers.set(++nextId,{fn,at:now+ms});return nextId},
+    clearTimeout(id){timers.delete(id)},
+    shouldRefreshMidjourney:()=>false,
+    probeMidjourneyOriginals:async(id,tab,slots)=>{
+      assert.equal(id,job);
+      assert.equal(tab,m.tabId);
+      for (let i=0;i<4;i++) {
+        if(slots.has(i)) continue;
+        calls.push(i);
+        if(available.has(i)) slots.set(i,{base64:"img"+i,mimeType:"image/jpeg"});
+        if(!slots.has(0)) break;
+      }
+      if(slots.size===4) return [0,1,2,3].map(i=>slots.get(i));
+    },
+    readMjJobPage:async()=>{pages++},
+    handlePageTaskMessage:e=>{results.push(e);messages.delete("k");return true}};
+  const poll=vm.runInNewContext(code+"\npollMjJob",scope);
+  return {m,messages,calls,results,available,scope,timers,pages:()=>pages,
+    poll:(reason)=>poll("k",m,reason),flush,async advance(ms){
+      const end=now+ms;
+      while(timers.size) {
+        const [id,timer]=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];
+        if(timer.at>end) break;
+        timers.delete(id);now=timer.at;timer.fn();await flush();
+      }
+      now=end;
+    }};
+}
+
+test("MJ cached originals get a 3s retry for just the missing slot and one complete result",async()=>{
+  const f=mjPollingFixture();
+  f.poll();await f.flush();
+  assert.equal(f.m.loaded,3);
+  assert.equal(f.results.length,0);
+  f.available.add(3);
+  await f.advance(2999);assert.equal(f.calls.length,4);
+  await f.advance(1);
+  assert.deepEqual(f.calls,[0,1,2,3,3]);
+  assert.equal(f.results.length,1);
+  assert.ok(acceptsMjEvent(f.m,f.results[0]));
+  assert.equal(f.pages(),0);
+  assert.equal(f.timers.size,0);
+});
+
+test("MJ handles ready during a pending read even with zero originals, without parallel downloads",async()=>{
+  const f=mjPollingFixture();
+  f.available.clear();
+  f.poll();f.poll("ready");f.poll("ready");await f.flush();
+  assert.deepEqual(f.calls,[0]);
+  assert.equal(f.timers.size,1);
+  for(const i of [0,1,2,3])f.available.add(i);
+  await f.advance(3000);
+  assert.equal(f.results.length,1);
+  assert.deepEqual(f.calls,[0,0,1,2,3]);
+});
+
+test("MJ bounds quick checks, does not open extra tabs, and preserves normal job-page fallback",async()=>{
+  const f=mjPollingFixture();
+  f.poll("ready");await f.flush();await f.advance(30000);
+  assert.equal(f.results.length,0);
+  assert.equal(f.m.mjFastChecks,5);
+  assert.equal(f.calls.length,9);
+  assert.equal(f.pages(),0);
+  assert.equal(f.timers.size,0);
+  f.poll();await f.flush();
+  assert.equal(f.pages(),1);
+  assert.equal(f.timers.size,0);
+});
+
+test("MJ quick checks stop after cancellation, reassignment or loss of tab ownership",async()=>{
+  for(const cancel of [f=>f.messages.delete("k"),f=>f.messages.set("k",{...f.m,studioRun:"new"}),
+    f=>f.scope.queue.running.length=0,f=>f.scope.tabRegistry.ownsTab=()=>false]) {
+    const f=mjPollingFixture();
+    f.poll("ready");await f.flush();assert.equal(f.timers.size,1);
+    cancel(f);f.available.add(3);await f.advance(3000);
+    assert.equal(f.calls.length,4);assert.equal(f.results.length,0);assert.equal(f.timers.size,0);
+  }
+});
+
+test("MJ does not probe rapidly before readiness and clears a pending timer on completion",async()=>{
+  const f=mjPollingFixture();
+  f.available.clear();f.poll();await f.flush();
+  assert.equal(f.timers.size,0);
+  assert.equal(f.pages(),1);
+  f.available.add(0);f.poll("ready");await f.flush();
+  assert.equal(f.timers.size,1);
+  for(const i of [1,2,3])f.available.add(i);
+  f.poll("ready");await f.flush();
+  assert.equal(f.timers.size,0);
+  assert.equal(f.results.length,1);
+  await f.advance(30000);
+  assert.equal(f.results.length,1);
+});
+
+test("MJ empty fast checks cannot extend the 20 minute deadline",async()=>{
+  const f=mjPollingFixture();
+  f.m.submittedAt-=20*60000-31000;
+  f.poll("ready");await f.flush();await f.advance(3000);
+  assert.equal(f.results[0].mjReadbackTimeout,true);
+  assert.equal(f.calls.length,4);
+  assert.equal(f.timers.size,0);
+});
+
 test("MJ retry reuses three verified slots in the same run and requests only the missing index",async()=>{
   const before=globalThis.chrome,calls=[],cache=new Map();
   try {
@@ -465,7 +577,7 @@ test("Midjourney uses the owned job page, preserves bytes, rejects unrelated pag
   class Reader{readAsDataURL(blob){this.result="data:"+blob.type+";base64,YWJj";this.onload()}}
   const read=vm.runInNewContext("("+readMjOriginal.toString()+")",{location,AbortSignal,FileReader:Reader,
     createImageBitmap:async()=>({width:2048,height:2048,close(){}}),
-    fetch:async url=>{urls.push(url);return new Response("abc",{headers:{"content-type":"image/jpeg"}})}});
+    fetch:async (url,options)=>{assert.equal(options.cache,"no-store");urls.push(url);return new Response("abc",{headers:{"content-type":"image/jpeg"}})}});
   assert.equal((await read(job,2)).base64,"YWJj");
   assert.equal(await read(job,4),undefined);
   location.pathname="/jobs/other";
@@ -767,4 +879,70 @@ test("Gemini renderer runs only on its tagged hidden app route and stops when sh
   assert.equal(continued.refresh(),0);
   assert.equal(continued.window.IntersectionObserver,Native);
   assert.equal(continued.document.visibilityState,"hidden");
+});
+
+test("opening a pinned MJ work and closing both tabs keeps its original poll owner",async()=>{
+  const f=mjPollingFixture(), {m,scope}=f;
+  const live=new Map([[m.tabId,{id:m.tabId,url:"https://www.midjourney.com/imagine",active:false}]]);
+  let next=100;
+  const tabs={
+    async get(id){if(!live.has(id))throw Error("closed");return live.get(id)},
+    async create(opts){const tab={id:next++,...opts};live.set(tab.id,tab);return tab},
+    async update(id,patch){return Object.assign(await this.get(id),patch)}
+  };
+  const registry=new TabRegistry(tabs);
+  scope.tabRegistry=registry;scope.chrome.tabs=tabs;
+  registry.map("k",m.tabId,m.conversationUrl,"midjourney");
+  const view=await registry.open("k",m.conversationUrl,"midjourney");
+  assert.equal(live.get(view.tabId).url,m.conversationUrl);
+  assert.equal(live.get(view.tabId).active,true);
+  assert.ok(registry.ownsTab("k",m.tabId));
+  assert.equal(registry.taskForTab(view.tabId),undefined);
+  live.clear();
+  const reopened=await registry.open("k",m.conversationUrl,"midjourney");
+  assert.ok(registry.ownsTab("k",m.tabId));
+  const images=[0,1,2,3].map(i=>({base64:"img"+i,mimeType:"image/png"}));
+  scope.readMjJobPage=async id=>{assert.equal(id,m.recordId);return images};
+  f.poll();await f.flush();
+  assert.equal(f.results.length,1);
+  assert.ok(acceptsMjEvent(m,f.results[0]));
+  assert.equal(f.results[0].studioRun,m.studioRun);
+  await registry.hibernate("k");
+  assert.equal(live.get(reopened.tabId).active,true);
+});
+
+test("closed MJ creator reuses one job tab for partial results, with ownership checks and a shared limit",async()=>{
+  for(const mode of ["finish","cancel","navigate","limit"]) {
+    const f=mjPollingFixture(), {scope,m}=f;
+    let pages=0,probes=0,live=m.conversationUrl;
+    scope.expectedBrowserConversationMatches=expectedBrowserConversationMatches;
+    scope.chrome.tabs.get=async id=>id===88?{id,url:live}:null;
+    scope.readMjJobPage=async (record,only,slots,retry)=>{
+      pages++;
+      assert.equal(record,m.recordId);
+      assert.ok(only);
+      for(const i of [0,1,2]) slots.set(i,{base64:"img"+i,mimeType:"image/jpeg"});
+      return retry(88);
+    };
+    scope.probeMidjourneyOriginals=async (id,tab,slots)=>{
+      probes++;
+      assert.equal(tab,88);
+      assert.equal(id,job);
+      assert.equal(slots.size,3);
+      if (mode==="finish") {
+        slots.set(3,{base64:"img3",mimeType:"image/jpeg"});
+        return [...slots.values()];
+      }
+    };
+    f.poll();await f.flush();
+    assert.equal(m.loaded,3);
+    await f.advance(2999);assert.equal(probes,0);
+    if(mode==="cancel")f.messages.delete("k");
+    if(mode==="navigate")live="https://www.midjourney.com/imagine";
+    f.poll("ready");await f.advance(16000);
+    assert.equal(probes,mode==="finish"?1:mode==="limit"?5:0);
+    assert.equal(pages,1);
+    assert.equal(f.results.length,mode==="finish"?1:0);
+    assert.equal(f.timers.size,0);
+  }
 });

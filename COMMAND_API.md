@@ -115,3 +115,11 @@ webimg.status 的 canvasActive 说明画布标签在本窗口内是否选中，c
 Gemini 正在运行时，可对当前画布的任务发送单条命令 `{"op":"webimg.refresh","taskId":"task-…"}`。该命令只请求一次后台渲染检查，不切标签、不重载、也不发送提示词；`refreshed: true` 仅表示任务页确认了这一轮检查，不代表生成已完成。前台标签、非本任务标签或已经结束的任务不会被刷新。
 
 本地即梦和 Midjourney 支持同平台并行。webProgress 中的 recordFound 表示已认领网页记录。Midjourney 的 mjStage、composerRestarts、originalChecks 分别表示准备或观察阶段、编辑器恢复次数和原图检查次数。完成后请同时核对 run.list、输出边及图片资产。
+
+本地 Midjourney 在已绑定作品后打开「真实对话」会单独显示作品，不替换取图标签。原创建页已关闭且只取到部分图片时，复用同一个后台作品页限次补查。webimg.status 的 mjIndependentViewer 为 true 表示支持此行为。
+
+本地 Midjourney 页面提示已完成或已取回部分原图后，后台会在同一作品上补查缺失的原图，四张收齐后一起写入。每轮结束后等 3 秒，最多快速补查 5 次，保留常规 30 秒恢复检查。补查不会重新提交生成。webimg.status 返回 mjFastRetryMs 和 mjFastRetryLimit。webProgress 的 loaded 表示已缓存的原图数，mjFastChecks 是 originalChecks 中的快速补查次数，未发生时可省略。
+
+## 本地存储
+
+本地版本通过 pixel_flow_execute 调用单条命令。storage.localStatus 查询本机 SQLite 状态和 revision，storage.audit 校验主库和全部图片并报告哈希与缺失数，storage.backups 只读列出本机备份时间及数量，恢复需在「存储空间」选定备份并确认。storage.backup 创建独立快照并在校验后返回目录名。备份存于程序同级的 backups/。每次提交使用唯一 requestId 和最新画布 expectedRevision。备份超时时先查原请求并核对快照，避免重复生成。迁移和授权扩展 ID 的方法见《本地数据与迁移.md》。

@@ -1,0 +1,17 @@
+dialog.settings-dialog {
+  position:fixed;
+  inset:0;
+  width:100%;
+  height:100dvh;
+  max-width:none;
+  max-height:none;
+  margin:0;
+  padding:20px;
+  box-sizing:border-box;
+  border:0;
+  color:inherit;
+  background:transparent;
+  overscroll-behavior:contain;
+}
+dialog.settings-dialog[open]{display:grid;place-items:center}
+dialog.settings-dialog::backdrop{background:rgba(30,33,39,.34);backdrop-filter:blur(8px)}

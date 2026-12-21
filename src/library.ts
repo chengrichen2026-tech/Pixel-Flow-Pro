@@ -1,3 +1,4 @@
+import { libraryText } from "./storage/local-library";
 export const LIBRARY_STORAGE_KEY = "pixelFlowMvpLibraryV1";
 export type PromptItem = { id: string; name: string; content: string; tags?: string[]; exampleAssetId?: string };
 export type MediaItem = { id: string; kind: "product" | "reference"; name: string; assetId: string; tags?: string[] };
@@ -15,7 +16,7 @@ const inferTags = (item: PromptItem) => {
 
 export function readLibrary(): LibraryData {
   try {
-    const parsed = JSON.parse(localStorage.getItem(LIBRARY_STORAGE_KEY) || "null");
+    const parsed = JSON.parse(libraryText() || "null");
     return {
       prompts: (parsed?.prompts || []).map((item: PromptItem) => ({ ...item, tags: inferTags(item) })),
       media: (parsed?.media || []).filter((item: MediaItem) => item?.assetId && (item.kind === "product" || item.kind === "reference")).map((item: MediaItem)=>({...item,tags:[...new Set((item.tags||[]).map(tag=>String(tag||"").trim()).filter(Boolean))]}))

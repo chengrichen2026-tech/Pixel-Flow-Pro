@@ -69,11 +69,11 @@ test("team submission persists its job before input upload and resumes the same 
   assert.match(executeTeamTask, /if \(jobId && run\.status === "uploading"\)/);
   assert.match(executeTeamTask, /const previousRun = runs\.at\(-2\)/);
   assert.match(executeTeamTask, /previousRun\?\.detail === "Invalid task run transition: sending -> uploading" \? previousRun\.id : run\.id/);
-  assert.match(executeTeamTask, /const remoteJob = await readTeamGatewayJob\(jobId\)/);
+  assert.match(executeTeamTask, /const remoteJob = await readTeamGatewayJob\(jobId, assertActive\)/);
   assert.match(executeTeamTask, /resumeUpload = remoteJob\.status === "uploading"/);
   assert.match(executeTeamTask, /if \(!resumeUpload\)[\s\S]*detail: "云端任务已提交，正在恢复进度"/);
   assert.match(executeTeamTask, /if \(!jobId \|\| resumeUpload\)/);
-  assert.match(executeTeamTask, /if \(!jobId\) await persistAndBroadcast/);
+  assert.match(executeTeamTask, /if \(!jobId\) await report/);
   assert.match(executeTeamTask, /runStatus: "uploading"[\s\S]*apiJobId: createdJobId/);
   assert.match(executeTeamTask, /requestId: submissionRunId/);
   assert.ok(

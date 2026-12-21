@@ -1,3 +1,5 @@
+import { libraryText, writeLibrary } from "./storage/local-library";
+import { storage } from "./storage/bridge-client";
 import { asWebProvider } from "./domain/generation-ui";
 import { useEffect, useRef } from "react";
 import { db } from "./db";
@@ -18,8 +20,14 @@ type LibraryMedia={id:string;kind:string;name?:string;tags?:string[];[key:string
 type LibraryPrompt={id:string;name?:string;content?:string;tags?:string[];exampleAssetId?:string;[key:string]:unknown};
 type LocalLibrary={prompts?:LibraryPrompt[];media?:LibraryMedia[];[key:string]:unknown};
 const normalizeTags=(tags:unknown)=>[...new Set((Array.isArray(tags)?tags:[]).map(tag=>String(tag||"").trim()).filter(Boolean))];
-const readLocalLibrary=():LocalLibrary=>{try{return JSON.parse(localStorage.getItem(LIBRARY_STORAGE_KEY)||"{}") as LocalLibrary}catch{return{}}};
-const saveLocalLibrary=(library:LocalLibrary)=>{localStorage.setItem(LIBRARY_STORAGE_KEY,JSON.stringify(library));window.dispatchEvent(new CustomEvent("pixel-flow:library-updated"))};
+const versions=new WeakMap<LocalLibrary,string>();
+const readLocalLibrary=():LocalLibrary=>{
+  const raw=libraryText()||'{"prompts":[],"media":[]}';
+  const library=JSON.parse(raw);
+  versions.set(library,raw);
+  return library;
+};
+const saveLocalLibrary=(library:LocalLibrary)=>writeLibrary(library,versions.get(library));
 const makeId=(prefix:string)=>`${prefix}-${crypto.randomUUID()}`;
 const dataUrlBlob=(value:unknown)=>{const match=String(value||"").match(/^data:([^;,]+);base64,([A-Za-z0-9+/=\s]+)$/);if(!match)throw new Error("imageDataUrl must be a base64 data URL.");const binary=atob(match[2].replace(/\s/g,"")),bytes=new Uint8Array(binary.length);for(let index=0;index<binary.length;index+=1)bytes[index]=binary.charCodeAt(index);return new Blob([bytes],{type:match[1]})};
 const productSeriesTag=(name:string)=>{const text=name.replace(/^durex-pd-\d+\s*[|｜]\s*/i,"");if(/^001/i.test(text))return"001系列";if(/^超薄/i.test(text))return"超薄系列";if(/^AiR/i.test(text))return"AiR系列";if(/^玻尿酸/.test(text))return"玻尿酸系列";if(/^草莓/.test(text))return"草莓系列";if(/^持久/.test(text))return"持久系列";return""};
@@ -37,7 +45,7 @@ async function importLibrary(command:Record<string,unknown>){
   const library=readLocalLibrary();library.prompts=library.prompts||[];library.media=library.media||[];
   const existing=scope==="prompts"?library.prompts:library.media.filter(item=>item.kind===scopeKind(scope)),existingNames=new Set(existing.map(item=>String(item.name||""))),created=normalized.filter(item=>!existingNames.has(String(item.name))),updated=normalized.filter(item=>existingNames.has(String(item.name)));
   if(preview)return{preview:true,scope,mode,total:normalized.length,created:created.map(item=>item.name),updated:updated.map(item=>item.name),removed:mode==="replace"?existing.filter(item=>!normalized.some(next=>next.name===item.name)).map(item=>item.name):[]};
-  const storeAsset=async(item:Record<string,unknown>,fallback="")=>{if(item.imageDataUrl){const assetId=makeId("asset");await db.assets.put({id:assetId,blob:dataUrlBlob(item.imageDataUrl),createdAt:Date.now()});return assetId}const assetId=String(item.assetId||fallback);if(!assetId)return"";if(!await db.assets.get(assetId))throw new Error(`Asset not found: ${assetId}`);return assetId};
+  const storeAsset=async(item:Record<string,unknown>,fallback="")=>{if(item.imageDataUrl){const assetId=makeId("asset");await db.assets.put({id:assetId,blob:dataUrlBlob(item.imageDataUrl),group:scope==="products"?"products":"references",createdAt:Date.now()});return assetId}const assetId=String(item.assetId||fallback);if(!assetId)return"";if(!await db.assets.get(assetId))throw new Error(`Asset not found: ${assetId}`);return assetId};
   if(scope==="prompts"){
     const next=mode==="replace"?[]:[...library.prompts];
     for(const item of normalized){const current=next.find(entry=>entry.name===item.name),exampleAssetId=await storeAsset(item,String(current?.exampleAssetId||""));const record={...(current||{}),id:current?.id||makeId("prompt"),name:String(item.name),content:String(item.content),tags:normalizeTags(item.tags),exampleAssetId,updatedAt:Date.now()};if(current)Object.assign(current,record);else next.push(record)}library.prompts=next;
@@ -45,7 +53,7 @@ async function importLibrary(command:Record<string,unknown>){
     const kind=scopeKind(scope),next=mode==="replace"?library.media.filter(item=>item.kind!==kind):[...library.media];
     for(const item of normalized){const current=next.find(entry=>entry.kind===kind&&entry.name===item.name),assetId=await storeAsset(item,String(current?.assetId||""));const record={...(current||{}),id:current?.id||makeId("media"),kind,name:String(item.name),tags:normalizeTags(item.tags),assetId,createdAt:Number(current?.createdAt)||Date.now()};if(current)Object.assign(current,record);else next.push(record)}library.media=next;
   }
-  saveLocalLibrary(library);return{preview:false,scope,mode,total:normalized.length,created:created.length,updated:updated.length,library:await librarySnapshot(scope)};
+  await saveLocalLibrary(library);return{preview:false,scope,mode,total:normalized.length,created:created.length,updated:updated.length,library:await librarySnapshot(scope)};
 }
 
 async function readUpscaleTask(taskId:string){
@@ -101,6 +109,10 @@ async function executeOne(command:Record<string,unknown>):Promise<Record<string,
   if(op==="task.recoverTeamResult"){const projectId=String(command.projectId||store.project?.id||""),taskId=String(command.taskId||""),jobId=String(command.jobId||"");if(!projectId||!taskId||!jobId)throw new Error("projectId, taskId, and jobId are required");const result=await chrome.runtime.sendMessage({type:"RECOVER_TEAM_RESULT",projectId,taskId,jobId});if(!result?.accepted)throw new Error(String(result?.error||"恢复团队生图结果失败"));await useStore.getState().openProject(projectId);return result}
   if(op==="task.duplicate"){await store.duplicateTask(String(command.taskId));return{taskId:useStore.getState().selected[0]}}
   if(op==="task.delete"||op==="node.delete"){store.setSelected([String(command.taskId||command.nodeId)]);await useStore.getState().deleteSelected();return{deletedId:String(command.taskId||command.nodeId)}}
+  if(op==="storage.localStatus")return storage("status");
+  if(op==="storage.audit")return storage("audit");
+  if(op==="storage.backups")return {backups:await storage("backups")};
+  if(op==="storage.backup")return storage("backup");
   if(op==="storage.inspect")return{report:await inspectAssetStorage()}
   if(op==="storage.cleanup")return cleanupUnusedAssets()
   if(op==="asset.deleteIfUnused"){
@@ -126,7 +138,7 @@ async function executeOne(command:Record<string,unknown>):Promise<Record<string,
   if(op==="node.move"){await store.moveNode(String(command.nodeId),command.position as {x:number,y:number});return{nodeId:String(command.nodeId)}}
   if(op==="history.undo"){await store.restoreDeleted();return{undone:true}}
   if(op==="library.import")return importLibrary(command)
-  if(op==="library.autoTagProducts"){const library=readLocalLibrary(),products=(library.media||[]).filter(item=>item.kind==="product"),preview=Boolean(command.preview),changes=[] as Array<Record<string,unknown>>;for(const item of products){const name=String(item.name||""),series=productSeriesTag(name),packaging=productPackageTag(name),before=normalizeTags(item.tags),managed=before.filter(tag=>!tag.endsWith("系列")&&tag!=="包装盒"&&tag!=="铝箔"),after=normalizeTags([...managed,...(series?[series]:[]),...(packaging?[packaging]:[])]);if(JSON.stringify(before)!==JSON.stringify(after))changes.push({id:item.id,name,before,after});if(!preview)item.tags=after}if(!preview)saveLocalLibrary(library);return{preview,total:products.length,changed:changes.length,unchanged:products.length-changes.length,unmatchedSeries:products.filter(item=>!productSeriesTag(String(item.name||""))).map(item=>({id:item.id,name:item.name})),unmatchedPackaging:products.filter(item=>!productPackageTag(String(item.name||""))).map(item=>({id:item.id,name:item.name})),changes}}
+  if(op==="library.autoTagProducts"){const library=readLocalLibrary(),products=(library.media||[]).filter(item=>item.kind==="product"),preview=Boolean(command.preview),changes=[] as Array<Record<string,unknown>>;for(const item of products){const name=String(item.name||""),series=productSeriesTag(name),packaging=productPackageTag(name),before=normalizeTags(item.tags),managed=before.filter(tag=>!tag.endsWith("系列")&&tag!=="包装盒"&&tag!=="铝箔"),after=normalizeTags([...managed,...(series?[series]:[]),...(packaging?[packaging]:[])]);if(JSON.stringify(before)!==JSON.stringify(after))changes.push({id:item.id,name,before,after});if(!preview)item.tags=after}if(!preview)await saveLocalLibrary(library);return{preview,total:products.length,changed:changes.length,unchanged:products.length-changes.length,unmatchedSeries:products.filter(item=>!productSeriesTag(String(item.name||""))).map(item=>({id:item.id,name:item.name})),unmatchedPackaging:products.filter(item=>!productPackageTag(String(item.name||""))).map(item=>({id:item.id,name:item.name})),changes}}
   throw new Error(`Unsupported Pixel Flow command: ${op}`);
 }
 async function handle(action:string,payload:Record<string,unknown>){if(action==="getUpscaleTask")return readUpscaleTask(String(payload.taskId||""));if(action==="getState")return stateSnapshot();if(action==="getStorage")return{report:await inspectAssetStorage()};if(action==="getProducts")return{products:productSnapshot()};if(action==="getLibrary")return librarySnapshot(String(payload.scope||"all"));if(action==="getImage"){const project=useStore.getState().project,node=project?.graph.nodes.find(candidate=>candidate.id===payload.nodeId) as CanvasNode|undefined;if(!node||!(node.kind==="image"||node.kind==="result"))throw new Error("Image/result node was not found in the current canvas.");const asset=await db.assets.get(node.assetId);if(!asset)throw new Error("The image asset is missing.");return{nodeId:node.id,title:node.kind==="image"?node.title:(node.title||"生成结果"),dataUrl:await blobDataUrl(asset.blob)}}if(action==="execute"){const commands=validateCommandBatch(payload.commands),results=[];for(const command of commands)results.push(await executeOne(command));return{results,state:stateSnapshot()}}throw new Error(`Unsupported bridge action: ${action}`)}

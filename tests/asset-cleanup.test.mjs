@@ -46,3 +46,24 @@ test("storage UI stays manual and does not ship a recycle bin", async () => {
   assert.doesNotMatch(protocol,/HIBERNATE_TASK_TABS/);
   assert.match(mcp,/pixel_flow_cleanup_storage/);
 });
+
+test("storage is a modal above management panels and leaves the active tab intact", async () => {
+  const [app,manager] = await Promise.all(["src/App.tsx","src/StorageManager.tsx"].map(path=>readFile(new URL(path,root),"utf8")));
+  assert.match(app,/onClick=\{\(\)=>setStorageOpen\(true\)\} title="存储空间"/);
+  assert.match(app,/<StorageManager onClose=\{\(\)=>setStorageOpen\(false\)\}/);
+  assert.doesNotMatch(app,/setManagementTab\(['"]storage/);
+  assert.match(manager,/<SettingsDialog className="storage-settings-backdrop" labelledBy="storage-settings-title" busy=\{busy\}/);
+});
+
+test("generation and storage settings use the same top-layer dialog over every library", async () => {
+  const [app,dialog,style] = await Promise.all(["src/App.tsx","src/SettingsDialog.tsx","src/settings-dialog.css"].map(path=>readFile(new URL(path,root),"utf8")));
+  assert.match(app,/<SettingsDialog className="api-settings-backdrop" labelledBy="api-settings-title" onClose=\{onClose\}/);
+  assert.doesNotMatch(app,/<div className="api-settings-backdrop"/);
+  assert.match(app,/aria-expanded=\{settingsOpen\} onClick=\{\(\)=>setSettingsOpen\(true\)\} title="生图设置"/);
+  assert.match(dialog,/<dialog ref=\{modal\}/);
+  assert.match(dialog,/dialog\.showModal\(\)/);
+  assert.match(dialog,/dialog\.close\(\)/);
+  assert.match(dialog,/onCancel=[\s\S]*if \(!busy\) onClose/);
+  assert.match(dialog,/!busy && event.target === event.currentTarget/);
+  assert.match(style,/dialog\.settings-dialog::backdrop/);
+});

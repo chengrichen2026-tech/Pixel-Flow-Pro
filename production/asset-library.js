@@ -1,8 +1,7 @@
 (() => {
   const nativeCanvas = document.documentElement.dataset.pixelFlowCanvas === "native";
-  const STORAGE_KEY = "pixelFlowMvpLibraryV1";
-  const DB_NAME = "gpt-node-canvas";
-  let databasePromise;
+  const storage = () => window.pixelFlowStorage;
+  const versions = new WeakMap();
   let panel;
   let rail;
   let gallery;
@@ -42,16 +41,14 @@
     return tags.length ? [...new Set(tags)] : ["功能"];
   };
   const readLibrary = () => {
-    try {
-      const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "null");
-      return { ...emptyLibrary(), promptSyncMode: parsed?.promptSyncMode, prompts: (parsed?.prompts || []).map((item) => ({ ...item, tags: promptTags(item) })), media: (parsed?.media || []).map((item) => ({ ...item, tags: normalizeTags(item.tags) })) };
-    } catch {
-      return emptyLibrary();
-    }
+    const raw = storage().libraryText() || '{"prompts":[],"media":[]}';
+    const parsed = JSON.parse(raw);
+    const library = { ...parsed, prompts: (parsed.prompts || []).map(item => ({ ...item, tags: promptTags(item) })), media: (parsed.media || []).map(item => ({ ...item, tags: normalizeTags(item.tags) })) };
+    versions.set(library, raw);
+    return library;
   };
-  const saveLibrary = (library) => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(library));
-    window.dispatchEvent(new CustomEvent("pixel-flow:library-updated"));
+  const saveLibrary = async library => {
+    await storage().writeLibrary(library, versions.get(library));
   };
   const escapeHtml = (value = "") => String(value).replace(/[&<>"']/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[character]);
   const libraryCardIcon = (name) => name === "delete"
@@ -187,11 +184,11 @@
     let exampleAssetId = result.removeExample ? "" : previousAssetId;
     if (result.selectedFile) {
       exampleAssetId = makeId("asset");
-      await putAsset({ id: exampleAssetId, blob: result.selectedFile, createdAt: now() });
+      await putAsset({ id: exampleAssetId, blob: result.selectedFile, group: "references", createdAt: now() });
     }
     if (existing) Object.assign(existing, { name: result.name, content: result.content, tags: result.tags, exampleAssetId, updatedAt: now() });
     else library.prompts.unshift({ id: makeId("prompt"), name: result.name, content: result.content, tags: result.tags, exampleAssetId, updatedAt: now() });
-    saveLibrary(library);
+    await saveLibrary(library);
     if (previousAssetId && previousAssetId !== exampleAssetId) await deletePromptAssetIfUnused(previousAssetId, library);
     renderPanel();
     notify(existing ? "提示词已更新" : "提示词已新增");
@@ -219,61 +216,14 @@
     });
   }
 
-  function openDatabase() {
-    if (!databasePromise) databasePromise = new Promise((resolve, reject) => {
-      const request = indexedDB.open(DB_NAME);
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
-    return databasePromise;
-  }
-
   async function getProject(projectId = currentProjectId()) {
-    if (!projectId) return null;
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const request = db.transaction("projects", "readonly").objectStore("projects").get(projectId);
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
+    return projectId ? storage().project(projectId) : null;
   }
 
-  async function getAllProjects() {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const request = db.transaction("projects", "readonly").objectStore("projects").getAll();
-      request.onsuccess = () => resolve((request.result || []).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)));
-      request.onerror = () => reject(request.error);
-    });
-  }
-
-  async function putAsset(record) {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const request = db.transaction("assets", "readwrite").objectStore("assets").put(record);
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
-    });
-  }
-
-  async function getAsset(assetId) {
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const request = db.transaction("assets", "readonly").objectStore("assets").get(assetId);
-      request.onsuccess = () => resolve(request.result);
-      request.onerror = () => reject(request.error);
-    });
-  }
-
-  async function deleteAsset(assetId) {
-    if (!assetId) return;
-    const db = await openDatabase();
-    return new Promise((resolve, reject) => {
-      const request = db.transaction("assets", "readwrite").objectStore("assets").delete(assetId);
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(request.error);
-    });
-  }
+  async function getAllProjects() { return storage().projects(); }
+  async function putAsset(record) { await storage().put(record); }
+  async function getAsset(assetId) { return storage().asset(assetId); }
+  async function deleteAsset(assetId) { if (assetId) await storage().remove(assetId); }
 
   async function deletePromptAssetIfUnused(assetId, library) {
     if (!assetId) return;
@@ -439,7 +389,7 @@
         const assetBackup = assetById.get(sourceAssetId);
         if (!assetBackup?.dataUrl) return "";
         const assetId = makeId("asset");
-        await putAsset({ id: assetId, blob: dataUrlToBlob(assetBackup.dataUrl), createdAt: now() });
+        await putAsset({ id: assetId, blob: dataUrlToBlob(assetBackup.dataUrl), group: incoming.media.some(m=>m.kind==="product" && m.assetId===sourceAssetId) ? "products" : "references", createdAt: now() });
         importedAssetIdMap.set(sourceAssetId, assetId);
         if (importedAssetIdMap.size % 10 === 0) notify(`正在导入${config.label}：已写入 ${importedAssetIdMap.size} 张图片…`);
         return assetId;
@@ -462,7 +412,7 @@
         if (existing) Object.assign(existing, media, { id: existing.id, assetId: assetId || existing.assetId, createdAt: existing.createdAt || now() });
         else if (assetId) local.media.push({ ...media, id: makeId("media"), assetId, createdAt: now() });
       }
-      saveLibrary(local);
+      await saveLibrary(local);
       for (const assetId of previousPromptAssetIds) await deletePromptAssetIfUnused(assetId, local);
       renderPanel();
       notify(`${config.label}导入完成：${(incoming.prompts || []).length} 条提示词，${(incoming.media || []).length} 张图片`);
@@ -583,10 +533,10 @@
     for (const file of files) {
       if (!file.type.startsWith("image/")) continue;
       const assetId = makeId("asset");
-      await putAsset({ id: assetId, blob: file, createdAt: now() });
+      await putAsset({ id: assetId, blob: file, group: kind === "product" ? "products" : "references", createdAt: now() });
       library.media.unshift({ id: makeId("media"), assetId, kind, name: file.name, tags: [], createdAt: now() });
     }
-    saveLibrary(library);
+    await saveLibrary(library);
     renderPanel();
     notify(`已导入 ${files.length} 张图片`);
   }
@@ -617,7 +567,7 @@
 
   function promptList(library, query) {
     const items = library.prompts.filter((item) => promptMatches(item, query));
-    return `<section class="pf-library-list">${items.map((item) => `<article class="pf-prompt-item pf-tagged-library-card"><div class="pf-prompt-example-thumb" ${item.exampleAssetId ? `data-thumb="${item.exampleAssetId}"` : ""}>${item.exampleAssetId ? "载入中" : "暂无示例图"}</div><header class="pf-management-card-meta"><strong title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</strong><span><button data-action="prompt-edit" data-id="${item.id}" aria-label="编辑提示词 ${escapeHtml(item.name)}" title="编辑">${libraryCardIcon("edit")}</button><button class="danger" data-action="prompt-delete" data-id="${item.id}" aria-label="删除提示词 ${escapeHtml(item.name)}" title="删除">${libraryCardIcon("delete")}</button></span></header>${promptTagBadges(item)}</article>`).join("") || "<p class=\"pf-empty\">没有符合当前筛选的提示词</p>"}</section>`;
+    return `<section class="pf-library-list">${items.map((item) => `<article class="pf-prompt-item pf-tagged-library-card"><div class="pf-prompt-example-thumb" ${item.exampleAssetId ? `data-thumb="${item.exampleAssetId}"` : ""}>${item.exampleAssetId ? "载入中" : "暂无示例图"}</div><header class="pf-management-card-meta"><strong title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</strong><span><button data-action="prompt-edit" data-id="${item.id}" aria-label="编辑提示词 ${escapeHtml(item.name)}" title="编辑">${libraryCardIcon("edit")}</button><button class="danger" data-action="prompt-delete" data-id="${item.id}" aria-label="删除提示词 ${escapeHtml(item.name)}" title="删除">${libraryCardIcon("delete")}</button></span></header>${promptTagBadges(item)}</article>`).join("") || (library.prompts.length ? '<p class="pf-empty">没有符合当前筛选的提示词</p>' : '<p class="pf-empty">还没有提示词。点击「新增提示词」或「导入提示词库」即可添加。</p>')}</section>`;
   }
 
   function mediaList(library, kind, query) {
@@ -627,7 +577,7 @@
 
   function promptUsageList(library, query) {
     const items = library.prompts.filter((item) => promptMatches(item, query));
-    return `<section class="pf-library-list pf-usage-list">${items.map((item) => `<article class="pf-prompt-item" data-id="${item.id}"><div class="pf-prompt-example-thumb" ${item.exampleAssetId ? `data-thumb="${item.exampleAssetId}"` : ""}>${item.exampleAssetId ? "载入中" : "暂无示例图"}</div><strong>${escapeHtml(item.name)}</strong>${promptTagBadges(item)}<footer><button data-action="prompt-create-task" data-id="${item.id}">创建任务</button></footer></article>`).join("") || "<p class=\"pf-empty\">没有符合当前筛选的提示词</p>"}</section>`;
+    return `<section class="pf-library-list pf-usage-list">${items.map((item) => `<article class="pf-prompt-item" data-id="${item.id}"><div class="pf-prompt-example-thumb" ${item.exampleAssetId ? `data-thumb="${item.exampleAssetId}"` : ""}>${item.exampleAssetId ? "载入中" : "暂无示例图"}</div><strong>${escapeHtml(item.name)}</strong>${promptTagBadges(item)}<footer><button data-action="prompt-create-task" data-id="${item.id}">创建任务</button></footer></article>`).join("") || (library.prompts.length ? '<p class="pf-empty">没有符合当前筛选的提示词</p>' : '<p class="pf-empty">还没有提示词，请先在提示词库中添加。</p>')}</section>`;
   }
 
   function mediaUsageList(library, kind, query) {
@@ -638,10 +588,26 @@
   }
 
 
+  let renderedLibrary;
+  window.addEventListener("pixel-flow:library-updated", () => {
+    if (!panel?.classList.contains("is-open")) return;
+    // Local edits already render their own changes. Also pick up edits from
+    // another window or a structured import without resetting this view.
+    requestAnimationFrame(() => {
+      if (!panel?.classList.contains("is-open") || renderedLibrary === storage().libraryText()) return;
+      const scrollTop = panel.querySelector(".pf-library-content")?.scrollTop || 0;
+      renderPanel();
+      const content = panel.querySelector(".pf-library-content");
+      if (content) content.scrollTop = scrollTop;
+    });
+  });
+
   function renderPanel() {
     if (!panel) return;
     releaseObjectUrls(panel);
     const library = readLibrary();
+    renderedLibrary = versions.get(library);
+    if (activeLibraryTag && !libraryTags(library, activeTab).includes(activeLibraryTag)) activeLibraryTag = "";
     const query = searchQuery.trim().toLowerCase();
     let content = "";
     if (panelMode === "usage") {
@@ -887,18 +853,18 @@
     }
     if (["prompt-replace", "prompt-append", "prompt-delete"].includes(action)) {
       const library = readLibrary(); const prompt = library.prompts.find((item) => item.id === target.dataset.id);
-      if (action === "prompt-delete") { const exampleAssetId = prompt?.exampleAssetId; library.prompts = library.prompts.filter((item) => item.id !== target.dataset.id); saveLibrary(library); await deletePromptAssetIfUnused(exampleAssetId, library); renderPanel(); }
+      if (action === "prompt-delete") { const exampleAssetId = prompt?.exampleAssetId; library.prompts = library.prompts.filter((item) => item.id !== target.dataset.id); await saveLibrary(library); await deletePromptAssetIfUnused(exampleAssetId, library); renderPanel(); }
       else if (prompt) await applyPrompt(prompt, action === "prompt-append" ? "append" : "replace");
     }
     if (["media-apply", "media-delete"].includes(action)) {
       const library = readLibrary(); const media = library.media.find((item) => item.id === target.dataset.id);
-      if (action === "media-delete") { library.media = library.media.filter((item) => item.id !== target.dataset.id); saveLibrary(library); removeMediaCard(target); }
+      if (action === "media-delete") { library.media = library.media.filter((item) => item.id !== target.dataset.id); await saveLibrary(library); removeMediaCard(target); }
       else if (media) await applyMedia(media);
     }
     if (action === "media-edit") {
       const library = readLibrary(); const media = library.media.find((item) => item.id === target.dataset.id);
       const result = media ? await openMediaDialog(media) : false;
-      if (media && result) { Object.assign(media, { name: result.name, tags: result.tags, updatedAt: now() }); saveLibrary(library); renderPanel(); notify("素材已更新"); }
+      if (media && result) { Object.assign(media, { name: result.name, tags: result.tags, updatedAt: now() }); await saveLibrary(library); renderPanel(); notify("素材已更新"); }
       return;
     }
   });
@@ -928,12 +894,12 @@
     if (input instanceof HTMLInputElement && input.dataset.importKind && input.files?.length) void importMedia([...input.files], input.dataset.importKind);
   });
 
-  function addCanvasImageToGallery(canvasImage) {
+  async function addCanvasImageToGallery(canvasImage) {
     const library = readLibrary();
     const existing = library.media.find((item) => item.kind === "reference" && item.assetId === canvasImage.assetId);
     if (existing) { notify("这张图片已在图库中"); return false; }
     library.media.unshift({ id: makeId("media"), kind: "reference", assetId: canvasImage.assetId, name: canvasImage.name || "画布图片", tags: [], createdAt: now() });
-    saveLibrary(library); renderPanel(); notify("已加入图库");
+    await saveLibrary(library); renderPanel(); notify("已加入图库");
     return true;
   }
 
@@ -952,7 +918,7 @@
   }
 
   let lastCanvasImageClick = { assetId: "", at: 0 };
-  document.addEventListener("click", (event) => {
+  document.addEventListener("click", async (event) => {
     const image = event.target instanceof Element ? event.target.closest("[data-canvas-library-asset-id]") : null;
     if (!image) return;
     const assetId = image.dataset.canvasLibraryAssetId;
@@ -961,7 +927,7 @@
     lastCanvasImageClick = { assetId, at: clickedAt };
     if (!isDoubleClick) return;
     lastCanvasImageClick = { assetId: "", at: 0 };
-    const saved = addCanvasImageToGallery({
+    const saved = await addCanvasImageToGallery({
       assetId,
       name: image.dataset.canvasLibraryName || "画布图片"
     });

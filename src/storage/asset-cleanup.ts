@@ -1,10 +1,12 @@
-import { db, type AssetRecord } from "../db";
+import { assetSizes, writeTransaction } from "./disk-database";
+import { db } from "../db";
 import { readLibrary, type LibraryData } from "../library";
 import type { Project } from "../types";
 
 // Protect assets that may have been written just before their canvas/library reference.
 export const ASSET_CLEANUP_GRACE_MS = 10 * 60 * 1000;
 
+type AssetRecord = {id:string;createdAt:number;blob:{size:number}};
 export type AssetStorageReport = {
   totalAssets: number;
   totalBytes: number;
@@ -58,15 +60,15 @@ export function buildAssetStorageReport(assets: AssetRecord[], projects: Project
 }
 
 export async function inspectAssetStorage(): Promise<AssetStorageReport> {
-  const [assets, projects] = await Promise.all([db.assets.toArray(), db.projects.toArray()]);
+  const [assets, projects] = await Promise.all([assetSizes(db), db.projects.toArray()]);
   return buildAssetStorageReport(assets, projects, readLibrary());
 }
 
 export async function cleanupUnusedAssets(): Promise<CleanupResult> {
   const library = readLibrary();
   const timestamp = Date.now();
-  return db.transaction("rw", db.projects, db.assets, async () => {
-    const [projects, assets] = await Promise.all([db.projects.toArray(), db.assets.toArray()]);
+  return writeTransaction(db, [db.projects, db.assets], async db => {
+    const [projects, assets] = await Promise.all([db.projects.toArray(), assetSizes(db)]);
     const unused = findUnusedAssets(assets, projects, library, timestamp);
     if (unused.length) await db.assets.bulkDelete(unused.map(asset => asset.id));
     const unusedIds = new Set(unused.map(asset => asset.id));
