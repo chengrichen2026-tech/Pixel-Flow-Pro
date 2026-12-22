@@ -3,6 +3,7 @@ import SettingsDialog from "./SettingsDialog";
 import { cleanupUnusedAssets, inspectAssetStorage, type AssetStorageReport } from "./storage/asset-cleanup";
 import { backupLabel, createBackup, listBackups, restoreBackup, type BackupEntry } from "./storage/backups";
 import { storage } from "./storage/bridge-client";
+import { storageBackend } from "./storage/bridge-client";
 import "./storage-manager.css";
 
 const formatBytes = (bytes: number) => {
@@ -34,6 +35,12 @@ export default function StorageManager({onClose}:{onClose:()=>void}) {
 
   useEffect(()=>{
     let alive=true;
+    if(storageBackend!=="sqlite"){
+      inspectAssetStorage().then(usage=>{
+        if(alive){setReport(usage);setNotice({text:"当前为浏览器兼容模式。SQLite 备份与恢复需要启动 Bridge。"})}
+      }).catch(error=>{if(alive)setNotice({text:errorMessage(error),failed:true})});
+      return ()=>{alive=false};
+    }
     Promise.all([inspectAssetStorage(),listBackups()]).then(([usage,history])=>{
       if(alive){setReport(usage);setItems(history)}
     }).catch(error=>{if(alive)setNotice({text:errorMessage(error),failed:true})});
@@ -91,7 +98,7 @@ export default function StorageManager({onClose}:{onClose:()=>void}) {
             <button className="primary" disabled={!chosen||busy} onClick={()=>void perform("restore")}>确认恢复</button>
           </div>
         </> : <>
-          <strong>备份与恢复</strong>
+          <strong>{storageBackend==="sqlite"?"备份与恢复":"浏览器存储"} </strong>
           <p className="storage-settings-note">{items.length?`最近备份 · ${backupLabel(items[0])}`:report?"还没有备份。可一次保存全部画布、图片和素材库。":"正在读取备份…"}</p>
           <div className="storage-actions">
             <button className="primary" disabled={busy||mode!=="home"||!report} onClick={()=>void perform("backup")}>立即备份</button>

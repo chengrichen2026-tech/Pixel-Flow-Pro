@@ -2,7 +2,7 @@ Pixel Flow v0.3.28｜使用说明
 文档更新：2026-12-21
 适用：Chrome / Edge，macOS / Windows
 
-首次安装或升级需要 Node.js 24 和本地 Bridge。请先阅读《本地数据与迁移.md》，绑定扩展 ID，并保留原扩展目录与浏览器数据。
+首次安装或升级随附 Node.js 24 和本地 Bridge。请先阅读《本地数据与迁移.md》，绑定扩展 ID，并保留原扩展目录与浏览器数据。Bridge 未启动时，画布仍可使用浏览器兼容存储。
 
 1. 工具结构与能力
 
@@ -22,7 +22,7 @@ Pixel Flow 是 Chrome / Edge 本地扩展，用一张无限画布组织图片、
 
 AI 接入层（可选）
 
-本机 Bridge + MCP 让 Codex 读写真实画布、启动任务、查询终态和下载结果。本地画布需要 Bridge，MCP 按需配置。
+本机 Bridge + MCP 让 Codex 读写 SQLite 画布、启动任务、查询终态和下载结果。Bridge 未启动时，画布仍可打开和编辑，MCP、SQLite 备份与恢复暂不可用。
 
 批量移动与并行生图
 

@@ -1,5 +1,5 @@
 import { libraryText, writeLibrary } from "./storage/local-library";
-import { storage } from "./storage/bridge-client";
+import { storage, storageBackend } from "./storage/bridge-client";
 import { asWebProvider } from "./domain/generation-ui";
 import { useEffect, useRef } from "react";
 import { db } from "./db";
@@ -14,7 +14,7 @@ const BRIDGE_URL="ws://127.0.0.1:43128/canvas";
 const LIBRARY_STORAGE_KEY="pixelFlowMvpLibraryV1";
 const clientId=()=>{const key="pixel-flow-bridge-client-id";let value=sessionStorage.getItem(key);if(!value){value=crypto.randomUUID();sessionStorage.setItem(key,value)}return value};
 const revision=()=>useStore.getState().project?.updatedAt??0;
-const stateSnapshot=()=>{const state=useStore.getState(),project=state.project;return{webImgVersion:11,canvasMoveVersion:1,ready:state.ready,revision:revision(),currentProjectId:project?.id,projects:state.projects.map(item=>({id:item.id,name:item.name,updatedAt:item.updatedAt,nodeCount:item.graph.nodes.filter(node=>!("hidden" in node&&node.hidden)).length})),project:project?{...project,graph:{nodes:project.graph.nodes.filter(node=>!("hidden" in node&&node.hidden)),edges:project.graph.edges.filter(edge=>!project.graph.nodes.some(node=>("hidden" in node&&node.hidden)&&(node.id===edge.source||node.id===edge.target)))}}:null,selectedNodeIds:state.selected}};
+const stateSnapshot=()=>{const state=useStore.getState(),project=state.project;return{webImgVersion:11,canvasMoveVersion:1,storageBackend,ready:state.ready,revision:revision(),currentProjectId:project?.id,projects:state.projects.map(item=>({id:item.id,name:item.name,updatedAt:item.updatedAt,nodeCount:item.graph.nodes.filter(node=>!("hidden" in node&&node.hidden)).length})),project:project?{...project,graph:{nodes:project.graph.nodes.filter(node=>!("hidden" in node&&node.hidden)),edges:project.graph.edges.filter(edge=>!project.graph.nodes.some(node=>("hidden" in node&&node.hidden)&&(node.id===edge.source||node.id===edge.target)))}}:null,selectedNodeIds:state.selected}};
 const blobDataUrl=(blob:Blob)=>new Promise<string>((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(String(reader.result));reader.onerror=()=>reject(reader.error);reader.readAsDataURL(blob)});
 type LibraryMedia={id:string;kind:string;name?:string;tags?:string[];[key:string]:unknown};
 type LibraryPrompt={id:string;name?:string;content?:string;tags?:string[];exampleAssetId?:string;[key:string]:unknown};

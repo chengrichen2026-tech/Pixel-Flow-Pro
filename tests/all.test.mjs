@@ -36,3 +36,5 @@ import "./upscale-command.test.mjs";
 import "./upscale-mcp.test.mjs";
 
 import "./studio.test.mjs";
+
+import "./bridge-optional.test.mjs";

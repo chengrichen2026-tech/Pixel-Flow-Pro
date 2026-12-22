@@ -421,7 +421,34 @@ var TaskRunRepository = class {
 };
 //#endregion
 //#region src/storage/bridge-client.ts
-var localMode = typeof chrome !== "undefined" && !!chrome.runtime?.id;
+var extensionId = typeof chrome !== "undefined" && chrome.runtime?.id;
+var bridgeStatusUrl = "http://127.0.0.1:43128/storage/status";
+async function probeBridge(fetcher = fetch, installed = Boolean(extensionId)) {
+	if (!installed) return false;
+	const controller = new AbortController();
+	const timeout = setTimeout(() => controller.abort(), 700);
+	try {
+		const response = await fetcher(bridgeStatusUrl, {
+			method: "POST",
+			cache: "no-store",
+			credentials: "omit",
+			redirect: "error",
+			headers: {
+				"X-Pixel-Flow": "storage-v1",
+				"Content-Type": "application/json"
+			},
+			body: "{}",
+			signal: controller.signal
+		});
+		if (!response.ok) return false;
+		return (await response.json()).ready === true;
+	} catch {
+		return false;
+	} finally {
+		clearTimeout(timeout);
+	}
+}
+var localMode = await probeBridge();
 async function send(action, body, headers = {}) {
 	const reply = await fetch("http://127.0.0.1:43128/storage/" + action, {
 		method: "POST",

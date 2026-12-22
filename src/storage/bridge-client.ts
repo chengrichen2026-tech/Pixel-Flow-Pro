@@ -1,5 +1,36 @@
-// Only the installed extension can access these local, origin-checked routes.
-export const localMode = typeof chrome !== "undefined" && !!chrome.runtime?.id;
+// Bridge is optional. When it is unavailable, the extension uses the original
+// IndexedDB backend and can open normally.
+const extensionId = typeof chrome !== "undefined" && chrome.runtime?.id;
+const bridgeStatusUrl = "http://127.0.0.1:43128/storage/status";
+
+export async function probeBridge(fetcher: typeof fetch = fetch, installed = Boolean(extensionId)): Promise<boolean> {
+  if (!installed) return false;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 700);
+  try {
+    const response = await fetcher(bridgeStatusUrl, {
+      method: "POST",
+      cache: "no-store",
+      credentials: "omit",
+      redirect: "error",
+      headers: { "X-Pixel-Flow": "storage-v1", "Content-Type": "application/json" },
+      body: "{}",
+      signal: controller.signal
+    });
+    if (!response.ok) return false;
+    const state = await response.json() as { ready?: boolean };
+    return state.ready === true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+// This runs before the database module is created, so the page and service
+// worker select the same backend from the first operation.
+export const localMode = await probeBridge();
+export const storageBackend = localMode ? "sqlite" : "indexeddb";
 export type Group = "uploads" | "products" | "references" | "results";
 export type AssetInfo = {id:string; createdAt:number; sha256:string; size:number; type:string; group:Group};
 export type BinaryAsset = {id:string; createdAt?:number; blob:Blob; group?:Group};

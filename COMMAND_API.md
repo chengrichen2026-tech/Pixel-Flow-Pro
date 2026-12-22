@@ -126,4 +126,4 @@ Gemini 正在运行时，可对当前画布的任务发送单条命令 `{"op":"w
 
 ## 本地存储
 
-本地版本通过 pixel_flow_execute 调用单条命令。storage.localStatus 查询本机 SQLite 状态和 revision，storage.audit 校验主库和全部图片并报告哈希与缺失数，storage.backups 只读列出本机备份时间及数量，恢复需在「存储空间」选定备份并确认。storage.backup 创建独立快照并在校验后返回目录名。备份存于程序同级的 backups/。每次提交使用唯一 requestId 和最新画布 expectedRevision。备份超时时先查原请求并核对快照，避免重复生成。迁移和授权扩展 ID 的方法见《本地数据与迁移.md》。
+本地版本通过 pixel_flow_execute 调用单条命令。Bridge 已连接时使用本机 SQLite，storage.localStatus 查询本机 SQLite 状态和 revision，storage.audit 校验主库和全部图片并报告哈希与缺失数，storage.backups 只读列出本机备份时间及数量，恢复需在「存储空间」选定备份并确认。Bridge 未启动时，画布自动回到浏览器 IndexedDB 兼容模式，扩展可以打开和编辑，但 MCP、SQLite 备份及恢复不可用。重新启动 Bridge 后刷新扩展即可回到 SQLite。storage.backup 创建独立快照并在校验后返回目录名。备份存于程序同级的 backups/。每次提交使用唯一 requestId 和最新画布 expectedRevision。备份超时时先查原请求并核对快照，避免重复生成。迁移和授权扩展 ID 的方法见《本地数据与迁移.md》。
